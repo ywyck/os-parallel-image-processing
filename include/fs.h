@@ -1,0 +1,165 @@
+/* fs.h —— 自建 inode 文件系统（同学 B 负责）
+ *
+ * 磁盘镜像布局（块大小 4096）：
+ *   [0]                      超级块
+ *   [inode_bitmap_blk ..]   inode 位图
+ *   [block_bitmap_blk ..]   数据块位图
+ *   [inode_table_blk ..]    inode 表（每 inode 128 字节）
+ *   [data_blk ..]           数据区（目录块、文件数据块、间接块）
+ *
+ * 错误码约定：成功返回 0 或非负值，失败返回负的 errno（如 -ENOENT、-ENOSPC）。
+ */
+#ifndef OSLAB_FS_H
+#define OSLAB_FS_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#define FS_BLOCK_SIZE      4096u
+#define FS_MAGIC           0x4D46534Fu /* "OSFM" */
+#define FS_VERSION         1u
+#define FS_ROOT_INO        1u
+#define FS_INODE_SIZE      128u
+#define FS_DIRENT_SIZE     32u
+#define FS_NAME_MAX        27u
+#define FS_DIRECT          12u
+#define FS_INDIRECT_PTRS   (FS_BLOCK_SIZE / 4u) /* 1024 */
+
+#define FS_MODE_FREE 0u
+#define FS_MODE_FILE 1u
+#define FS_MODE_DIR  2u
+
+/* 打开标志 */
+#define FS_O_RDONLY 0x01u
+#define FS_O_WRONLY 0x02u
+#define FS_O_RDWR   0x03u
+#define FS_O_CREAT  0x10u
+#define FS_O_TRUNC  0x20u
+#define FS_O_APPEND 0x40u
+/** 关闭时写入 commit_flag + 内容校验和，用于"安全提交"。 */
+#define FS_O_COMMIT 0x80u
+
+/* ---------------- 生命周期 ---------------- */
+
+/** 格式化一个新镜像（会覆盖同名文件）。 */
+int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count);
+
+/** 挂载镜像；镜像必须已存在。 */
+int fs_mount(const char *image);
+
+/** 卸载：同步数据、标记干净关闭。 */
+int fs_unmount(void);
+
+int fs_is_mounted(void);
+
+/** 把内存中的元数据与缓存刷回镜像文件。 */
+int fs_sync(void);
+
+/** 镜像文件路径（未挂载返回 NULL）。 */
+const char *fs_image_path(void);
+
+/* ---------------- 元数据查询 ---------------- */
+
+typedef struct {
+    uint32_t ino;
+    uint16_t mode;
+    uint16_t nlink;
+    uint32_t size;
+    uint32_t blocks;
+    uint32_t atime;
+    uint32_t mtime;
+    uint32_t ctime;
+    uint32_t commit_flag;
+    uint32_t checksum;
+} fs_stat_t;
+
+typedef struct {
+    uint32_t block_size;
+    uint32_t total_blocks;
+    uint32_t free_blocks;
+    uint32_t inode_count;
+    uint32_t free_inodes;
+} fs_space_t;
+
+int fs_stat(const char *path, fs_stat_t *st);
+int fs_statfs(fs_space_t *sp);
+int fs_exists(const char *path);
+int fs_file_size(const char *path, size_t *size);
+
+typedef int (*fs_dir_cb)(const char *name, uint32_t ino, uint16_t mode, void *arg);
+/** 遍历目录（不含 "." 与 ".."）。 */
+int fs_readdir(const char *path, fs_dir_cb cb, void *arg);
+
+/* ---------------- 目录与文件管理 ---------------- */
+
+int fs_mkdir(const char *path);
+int fs_mkdir_p(const char *path);
+int fs_create(const char *path);
+int fs_unlink(const char *path);
+int fs_rmdir(const char *path);
+/** 递归删除目录或文件。 */
+int fs_remove_tree(const char *path);
+/** 原子重命名；目标存在则替换。 */
+int fs_rename(const char *from, const char *to);
+
+/* ---------------- 文件句柄 API ---------------- */
+
+typedef struct fs_file fs_file_t;
+
+fs_file_t *fs_open(const char *path, int flags);
+ssize_t    fs_read(fs_file_t *f, void *buf, size_t len);
+ssize_t    fs_write(fs_file_t *f, const void *buf, size_t len);
+int        fs_seek(fs_file_t *f, int64_t off, int whence);
+int64_t    fs_tell(fs_file_t *f);
+int        fs_close(fs_file_t *f);
+
+/* ---------------- 便捷接口 ---------------- */
+
+/** 覆盖写入（不提交，commit_flag=0）。 */
+int fs_write_file(const char *path, const void *data, size_t len);
+
+/**
+ * 安全提交：写临时文件 -> 写入 commit_flag 与内容校验和 -> fsync -> 原子 rename。
+ * 任何中途失败都会清理临时文件，绝不会留下"半写入却被当成有效结果"的文件。
+ */
+int fs_write_atomic(const char *path, const void *data, size_t len);
+
+/** 原始读取（不校验提交状态）。 */
+int fs_read_file(const char *path, void **data, size_t *len);
+
+/** 校验读取：要求 commit_flag=1 且内容校验和匹配，否则返回 -EIO。 */
+int fs_read_verified(const char *path, void **data, size_t *len);
+
+/** 追加写入（用于日志类文件）。 */
+int fs_append_file(const char *path, const void *data, size_t len);
+
+/* ---------------- LRU 块缓存（选做扩展） ---------------- */
+
+typedef struct {
+    uint32_t capacity;  /* 容量（块） */
+    uint32_t used;      /* 当前缓存块数 */
+    uint64_t accesses;  /* 访问总次数（读 + 写） */
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t writes;    /* 写穿透次数 */
+} fs_cache_stats_t;
+
+/** 配置缓存容量（块数）；0 表示关闭缓存。 */
+int  fs_cache_configure(uint32_t capacity_blocks);
+int  fs_cache_get_stats(fs_cache_stats_t *st);
+void fs_cache_reset_stats(void);
+
+/* ---------------- 一致性检查 ---------------- */
+
+/**
+ * 检查镜像一致性：超级块、位图计数、inode 块引用、目录项有效性、孤儿块。
+ * repair != 0 时修复可修复项（重算空闲计数、回收孤儿块、清理悬空目录项）。
+ */
+int fs_check(int repair, char *report, size_t report_len);
+
+/** 把错误码转成可读字符串。 */
+const char *fs_strerror(int err);
+
+#endif /* OSLAB_FS_H */
