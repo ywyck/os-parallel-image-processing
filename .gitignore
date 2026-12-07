@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+demo/result.ppm
+demo/*.png
+demo/*.bmp
