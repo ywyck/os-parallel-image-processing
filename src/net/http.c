@@ -1,0 +1,634 @@
+/* http.c —— 可视化前端用的 HTTP JSON API + 静态文件服务（同学 D）
+ *
+ * 路由一览（token 通过 Authorization: Bearer 或 ?token= 传递）
+ *   GET  /api/login?user=&pass=        登录，返回 {ok,token,user,role}
+ *   GET  /api/state                    全局状态快照（worker/队列/作业/指标/缓存/文件系统）
+ *   GET  /api/jobs?owner=              作业列表（普通用户只能看自己的）
+ *   GET  /api/job?id=N                 作业详情（含全部图块状态）
+ *   GET  /api/history?job=N&tile=K     单个图块的执行历史
+ *   GET  /api/tile?job=N&idx=K         图块已提交像素（原始字节，响应头给出宽高与通道数）
+ *   GET  /api/image?job=N&which=0|1    输入图 / 结果图（BMP）
+ *   GET  /api/events?since=N           增量事件流
+ *   GET  /api/metrics                  指标
+ *   POST /api/submit?op=&priority=     请求体即图像文件字节
+ *   POST /api/admin?cmd=...            管理操作（需管理员）
+ *   GET  /                             静态页面（web_root）
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "server.h"
+#include "proto.h"
+
+#include "fs.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define HTTP_MAX_HEAD   16384
+#define HTTP_MAX_BODY   (64u * 1024u * 1024u)
+#define HTTP_MAX_QUERY  32
+
+static int g_listen = -1;
+static pthread_t g_accept;
+static volatile int g_stop = 0;
+static int g_started = 0;
+static char g_webroot[512] = "web";
+
+typedef struct {
+    char key[64];
+    char val[256];
+} qparam_t;
+
+typedef struct {
+    char method[8];
+    char path[512];
+    char query[1024];
+    qparam_t q[HTTP_MAX_QUERY];
+    int  nq;
+    char token[80];
+    size_t content_len;
+} req_t;
+
+/* =====================================================================
+ *                          小工具
+ * ===================================================================== */
+
+static void url_decode(char *s) {
+    char *o = s;
+    for (char *p = s; *p; p++) {
+        if (*p == '%' && p[1] && p[2]) {
+            char hex[3] = {p[1], p[2], 0};
+            *o++ = (char)strtol(hex, NULL, 16);
+            p += 2;
+        } else if (*p == '+') {
+            *o++ = ' ';
+        } else {
+            *o++ = *p;
+        }
+    }
+    *o = 0;
+}
+
+static void parse_query(req_t *r) {
+    r->nq = 0;
+    char buf[1024];
+    str_copy(buf, sizeof buf, r->query);
+    char *save = NULL;
+    for (char *kv = strtok_r(buf, "&", &save); kv && r->nq < HTTP_MAX_QUERY;
+         kv = strtok_r(NULL, "&", &save)) {
+        char *eq = strchr(kv, '=');
+        if (eq) *eq = 0;
+        str_copy(r->q[r->nq].key, sizeof r->q[r->nq].key, kv);
+        str_copy(r->q[r->nq].val, sizeof r->q[r->nq].val, eq ? eq + 1 : "");
+        url_decode(r->q[r->nq].val);
+        r->nq++;
+    }
+}
+
+static const char *qget(const req_t *r, const char *key) {
+    for (int i = 0; i < r->nq; i++)
+        if (str_eq(r->q[i].key, key)) return r->q[i].val;
+    return NULL;
+}
+
+static long qget_int(const req_t *r, const char *key, long def) {
+    const char *v = qget(r, key);
+    if (!v || !*v) return def;
+    return strtol(v, NULL, 10);
+}
+
+static void send_raw(int fd, int code, const char *status, const char *ctype, const void *body,
+                     size_t len, const char *extra_headers) {
+    char head[1024];
+    int n = snprintf(head, sizeof head,
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "%s"
+                     "\r\n",
+                     code, status, ctype, len, extra_headers ? extra_headers : "");
+    if (n > 0) write_all(fd, head, (size_t)n);
+    if (len && body) write_all(fd, body, len);
+}
+
+static void send_json(int fd, int code, const char *status, buf_t *b) {
+    send_raw(fd, code, status, "application/json; charset=utf-8", b->data, b->len, NULL);
+}
+
+static void send_err(int fd, int code, const char *status, const char *msg) {
+    buf_t b;
+    buf_init(&b);
+    buf_append_str(&b, "{\n  \"error\": ");
+    json_str(&b, msg);
+    buf_append_str(&b, "\n}\n");
+    send_json(fd, code, status, &b);
+    buf_free(&b);
+}
+
+/* =====================================================================
+ *                          静态文件
+ * ===================================================================== */
+
+static const char *mime_of(const char *path) {
+    if (str_ends_with(path, ".html") || str_ends_with(path, ".htm")) return "text/html; charset=utf-8";
+    if (str_ends_with(path, ".js")) return "application/javascript; charset=utf-8";
+    if (str_ends_with(path, ".css")) return "text/css; charset=utf-8";
+    if (str_ends_with(path, ".json")) return "application/json; charset=utf-8";
+    if (str_ends_with(path, ".png")) return "image/png";
+    if (str_ends_with(path, ".jpg") || str_ends_with(path, ".jpeg")) return "image/jpeg";
+    if (str_ends_with(path, ".svg")) return "image/svg+xml";
+    if (str_ends_with(path, ".ico")) return "image/x-icon";
+    return "application/octet-stream";
+}
+
+static void serve_static(int fd, const char *path) {
+    if (strstr(path, "..")) {
+        send_err(fd, 400, "Bad Request", "非法路径");
+        return;
+    }
+    char full[1024];
+    if (str_eq(path, "/") || !*path) path = "/index.html";
+    snprintf(full, sizeof full, "%s%s", g_webroot, path);
+
+    FILE *f = fopen(full, "rb");
+    if (!f) {
+        send_err(fd, 404, "Not Found", "文件不存在");
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 16 * 1024 * 1024) {
+        fclose(f);
+        send_err(fd, 500, "Internal Server Error", "文件过大或读取失败");
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz ? (size_t)sz : 1);
+    if (!buf) {
+        fclose(f);
+        send_err(fd, 500, "Internal Server Error", "内存不足");
+        return;
+    }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    send_raw(fd, 200, "OK", mime_of(full), buf, got, NULL);
+    free(buf);
+}
+
+/* =====================================================================
+ *                          路由
+ * ===================================================================== */
+
+static int require_auth(int fd, const req_t *r, char *user, size_t un, int *role) {
+    if (!r->token[0]) {
+        send_err(fd, 401, "Unauthorized", "缺少令牌，请先登录");
+        return -1;
+    }
+    if (auth_session_lookup(r->token, user, un, role) != 0) {
+        send_err(fd, 401, "Unauthorized", "令牌无效或已过期");
+        return -1;
+    }
+    return 0;
+}
+
+static void route(int fd, req_t *r, const uint8_t *body, size_t body_len) {
+    char user[SRV_NAME_MAX] = "";
+    int role = ROLE_USER;
+
+    if (str_eq(r->path, "/api/login")) {
+        const char *u = qget(r, "user");
+        const char *p = qget(r, "pass");
+        if (!u || !p) {
+            send_err(fd, 400, "Bad Request", "缺少 user 或 pass");
+            return;
+        }
+        int rr = ROLE_USER;
+        if (auth_login(u, p, &rr) != 0) {
+            send_err(fd, 403, "Forbidden", "用户名或密码错误");
+            return;
+        }
+        char tk[64];
+        if (auth_session_create(u, rr, tk, sizeof tk) != 0) {
+            send_err(fd, 500, "Internal Server Error", "创建会话失败");
+            return;
+        }
+        buf_t b;
+        buf_init(&b);
+        buf_append_str(&b, "{\n  \"ok\": true, \"token\": ");
+        json_str(&b, tk);
+        buf_append_str(&b, ", \"user\": ");
+        json_str(&b, u);
+        buf_printf(&b, ", \"role\": \"%s\"\n}\n", rr == ROLE_ADMIN ? "admin" : "user");
+        send_json(fd, 200, "OK", &b);
+        buf_free(&b);
+        srv_emit("LOGIN", 0, 0, 0, -1, 0, "user=%s role=%s (web)", u,
+                 rr == ROLE_ADMIN ? "admin" : "user");
+        return;
+    }
+
+    if (!str_starts_with(r->path, "/api/")) {
+        serve_static(fd, r->path);
+        return;
+    }
+
+    if (require_auth(fd, r, user, sizeof user, &role) != 0) return;
+
+    buf_t b;
+    buf_init(&b);
+
+    if (str_eq(r->path, "/api/state")) {
+        srv_state_json(&b);
+        send_json(fd, 200, "OK", &b);
+    } else if (str_eq(r->path, "/api/metrics")) {
+        srv_metrics_json(&b);
+        send_json(fd, 200, "OK", &b);
+    } else if (str_eq(r->path, "/api/jobs")) {
+        const char *owner = qget(r, "owner");
+        if (role != ROLE_ADMIN) owner = user;
+        srv_list_jobs_json(owner, &b);
+        send_json(fd, 200, "OK", &b);
+    } else if (str_eq(r->path, "/api/job")) {
+        uint32_t id = (uint32_t)qget_int(r, "id", 0);
+        int rc = srv_job_access(id, user, role);
+        if (rc != 0) send_err(fd, rc == -EACCES ? 403 : 404, rc == -EACCES ? "Forbidden" : "Not Found",
+                              rc == -EACCES ? "无权访问他人作业" : "作业不存在");
+        else {
+            srv_job_json(id, &b);
+            send_json(fd, 200, "OK", &b);
+        }
+    } else if (str_eq(r->path, "/api/history")) {
+        uint32_t id = (uint32_t)qget_int(r, "job", 0);
+        uint32_t ti = (uint32_t)qget_int(r, "tile", 0);
+        int rc = srv_job_access(id, user, role);
+        if (rc != 0) send_err(fd, rc == -EACCES ? 403 : 404, rc == -EACCES ? "Forbidden" : "Not Found",
+                              rc == -EACCES ? "无权访问他人作业" : "作业不存在");
+        else {
+            srv_tile_history_json(id, ti, &b);
+            send_json(fd, 200, "OK", &b);
+        }
+    } else if (str_eq(r->path, "/api/events")) {
+        uint64_t since = (uint64_t)qget_int(r, "since", 0);
+        srv_events_json(since, &b);
+        send_json(fd, 200, "OK", &b);
+    } else if (str_eq(r->path, "/api/tile")) {
+        uint32_t id = (uint32_t)qget_int(r, "job", 0);
+        uint32_t ti = (uint32_t)qget_int(r, "idx", 0);
+        int rc = srv_job_access(id, user, role);
+        if (rc != 0) {
+            send_err(fd, rc == -EACCES ? 403 : 404, rc == -EACCES ? "Forbidden" : "Not Found",
+                     rc == -EACCES ? "无权访问他人作业" : "作业不存在");
+        } else {
+            int w = 0, h = 0, ch = 0;
+            uint8_t *px = NULL;
+            rc = srv_tile_pixels(id, ti, &w, &h, &ch, &px);
+            if (rc != 0) {
+                send_err(fd, 404, "Not Found", "该图块尚未提交");
+            } else {
+                char extra[128];
+                snprintf(extra, sizeof extra, "X-Tile-W: %d\r\nX-Tile-H: %d\r\nX-Tile-Channels: %d\r\n",
+                         w, h, ch);
+                send_raw(fd, 200, "OK", "application/octet-stream", px, (size_t)w * h * ch, extra);
+                free(px);
+            }
+        }
+    } else if (str_eq(r->path, "/api/image")) {
+        uint32_t id = (uint32_t)qget_int(r, "job", 0);
+        int which = (int)qget_int(r, "which", 1);
+        int rc = srv_job_access(id, user, role);
+        if (rc != 0) {
+            send_err(fd, rc == -EACCES ? 403 : 404, rc == -EACCES ? "Forbidden" : "Not Found",
+                     rc == -EACCES ? "无权访问他人作业" : "作业不存在");
+        } else {
+            uint8_t *data = NULL;
+            size_t len = 0;
+            rc = srv_image_bmp(id, which, &data, &len);
+            if (rc != 0) {
+                send_err(fd, 404, "Not Found", which == 1 ? "结果图尚未生成" : "读取输入图失败");
+            } else {
+                send_raw(fd, 200, "OK", "image/bmp", data, len, NULL);
+                free(data);
+            }
+        }
+    } else if (str_eq(r->path, "/api/submit")) {
+        const char *opname = qget(r, "op");
+        op_t op = opname ? op_from_name(opname) : OP_NONE;
+        if (!op_is_valid(op)) {
+            send_err(fd, 400, "Bad Request", "op 必须是 gray/invert/blur/sobel");
+        } else if (!body || !body_len) {
+            send_err(fd, 400, "Bad Request", "请求体为空，请直接上传图像文件");
+        } else {
+            int priority = (int)qget_int(r, "priority", 0);
+            uint32_t job_id = 0;
+            char err[256];
+            int rc = srv_submit(user, body, body_len, op, priority, &job_id, err, sizeof err);
+            if (rc != 0) {
+                send_err(fd, 400, "Bad Request", err[0] ? err : "提交失败");
+            } else {
+                buf_printf(&b, "{\n  \"ok\": true, \"job_id\": %u\n}\n", job_id);
+                send_json(fd, 200, "OK", &b);
+            }
+        }
+    } else if (str_eq(r->path, "/api/admin")) {
+        if (role != ROLE_ADMIN) {
+            send_err(fd, 403, "Forbidden", "需要管理员权限");
+        } else {
+            const char *cmd = qget(r, "cmd");
+            int rc = 0;
+            char err[256] = "";
+            if (!cmd) rc = -EINVAL;
+            else if (str_eq(cmd, ADMIN_KILL_WORKER)) rc = srv_kill_worker((int)qget_int(r, "slot", -1));
+            else if (str_eq(cmd, ADMIN_SET_POLICY)) rc = srv_set_policy(qget(r, "policy"));
+            else if (str_eq(cmd, ADMIN_SET_DELAY)) rc = srv_set_delay((int)qget_int(r, "ms", 0));
+            else if (str_eq(cmd, ADMIN_PAUSE)) rc = srv_pause();
+            else if (str_eq(cmd, ADMIN_RESUME)) rc = srv_resume();
+            else if (str_eq(cmd, ADMIN_CACHE)) rc = srv_set_cache((uint32_t)qget_int(r, "blocks", 0));
+            else if (str_eq(cmd, ADMIN_INJECT)) {
+                int slot = (int)qget_int(r, "slot", -1);
+                int kind = (int)qget_int(r, "kind", 0);
+                if (slot < 0 || slot >= WORKER_MAX) rc = -EINVAL;
+                else {
+                    sched_inject_fault(slot, kind);
+                    snprintf(err, sizeof err, "已为 worker %d 注入故障 %d", slot, kind);
+                }
+            } else if (str_eq(cmd, ADMIN_BACKUP)) {
+                const char *p = qget(r, "path");
+                rc = p ? srv_backup(p, err, sizeof err) : -EINVAL;
+            } else if (str_eq(cmd, ADMIN_RESTORE)) {
+                const char *p = qget(r, "path");
+                rc = p ? srv_restore(p, err, sizeof err) : -EINVAL;
+            } else rc = -EINVAL;
+
+            if (rc != 0) {
+                send_err(fd, 400, "Bad Request", err[0] ? err : "操作失败");
+            } else {
+                buf_append_str(&b, "{\n  \"ok\": true, \"msg\": ");
+                json_str(&b, err);
+                buf_append_str(&b, "\n}\n");
+                send_json(fd, 200, "OK", &b);
+            }
+        }
+    } else {
+        send_err(fd, 404, "Not Found", "未知接口");
+    }
+
+    buf_free(&b);
+}
+
+/* =====================================================================
+ *                          连接处理
+ * ===================================================================== */
+
+typedef struct {
+    int fd;
+} hconn_t;
+
+/**
+ * 找到 HTTP 头部的结束位置（含结尾的空行），返回头部总字节数；未找到返回 -1。
+ * 需要同时兼容 "\r\n\r\n"（标准）与 "\n\n"（宽松客户端）。
+ */
+static long find_header_end(const uint8_t *d, size_t n) {
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (d[i] == '\n' && d[i + 1] == '\n') return (long)(i + 2);
+        if (i + 3 < n && d[i] == '\r' && d[i + 1] == '\n' && d[i + 2] == '\r' && d[i + 3] == '\n')
+            return (long)(i + 4);
+    }
+    return -1;
+}
+
+static void *http_conn(void *arg) {
+    hconn_t *c = (hconn_t *)arg;
+    int fd = c->fd;
+    free(c);
+
+    buf_t head;
+    buf_init(&head);
+    char chunk[4096];
+    size_t header_end = 0;
+    for (;;) {
+        long sep = find_header_end(head.data, head.len);
+        if (sep >= 0) {
+            header_end = (size_t)sep;
+            break;
+        }
+        if (head.len > HTTP_MAX_HEAD) break;
+        ssize_t n = read(fd, chunk, sizeof chunk);
+        if (n <= 0) break;
+        buf_append(&head, chunk, (size_t)n);
+    }
+    if (!header_end) {
+        buf_free(&head);
+        close(fd);
+        return NULL;
+    }
+
+    /* 请求行 */
+    char *text = (char *)malloc(header_end + 1);
+    if (!text) {
+        buf_free(&head);
+        close(fd);
+        return NULL;
+    }
+    memcpy(text, head.data, header_end);
+    text[header_end] = 0;
+
+    req_t r;
+    memset(&r, 0, sizeof r);
+    char *line_end = strstr(text, "\r\n");
+    if (!line_end) line_end = strchr(text, '\n');
+    if (!line_end) {
+        free(text);
+        buf_free(&head);
+        close(fd);
+        return NULL;
+    }
+    *line_end = 0;
+    char version[16] = "";
+    if (sscanf(text, "%7s %511s %15s", r.method, r.path, version) < 2) {
+        free(text);
+        buf_free(&head);
+        send_err(fd, 400, "Bad Request", "请求行格式错误");
+        close(fd);
+        return NULL;
+    }
+    char *qm = strchr(r.path, '?');
+    if (qm) {
+        *qm = 0;
+        str_copy(r.query, sizeof r.query, qm + 1);
+    }
+    parse_query(&r);
+
+    /* 头部：逐行解析，兼容 CRLF 与 LF */
+    for (char *p = line_end + 1; *p;) {
+        while (*p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        char *eol = strchr(p, '\n');
+        if (!eol) break;
+        char *line = p;
+        size_t len = (size_t)(eol - line);
+        if (len && line[len - 1] == '\r') line[len - 1] = 0;
+        *eol = 0;
+        if (!*line) { p = eol + 1; continue; }
+
+        char *colon = strchr(line, ':');
+        if (colon) {
+            *colon = 0;
+            char *v = colon + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            if (strcasecmp(line, "Content-Length") == 0)
+                r.content_len = (size_t)strtoul(v, NULL, 10);
+            else if (strcasecmp(line, "Authorization") == 0) {
+                if (str_starts_with(v, "Bearer ")) str_copy(r.token, sizeof r.token, v + 7);
+                else str_copy(r.token, sizeof r.token, v);
+            }
+        }
+        p = eol + 1;
+    }
+    free(text);
+
+    if (!r.token[0]) {
+        const char *t = qget(&r, "token");
+        if (t) str_copy(r.token, sizeof r.token, t);
+    }
+    if (r.content_len > HTTP_MAX_BODY) {
+        send_err(fd, 413, "Payload Too Large", "请求体过大");
+        buf_free(&head);
+        close(fd);
+        return NULL;
+    }
+
+    /* 请求体 */
+    uint8_t *body = NULL;
+    size_t body_len = 0;
+    if (r.content_len) {
+        body = (uint8_t *)malloc(r.content_len);
+        if (!body) {
+            send_err(fd, 500, "Internal Server Error", "内存不足");
+            buf_free(&head);
+            close(fd);
+            return NULL;
+        }
+        size_t have = head.len - header_end;
+        if (have > r.content_len) have = r.content_len;
+        if (have) memcpy(body, head.data + header_end, have);
+        body_len = have;
+        while (body_len < r.content_len) {
+            ssize_t n = read(fd, body + body_len, r.content_len - body_len);
+            if (n <= 0) break;
+            body_len += (size_t)n;
+        }
+    }
+    buf_free(&head);
+
+    if (str_eq(r.method, "OPTIONS")) {
+        send_raw(fd, 204, "No Content", "text/plain", NULL, 0, NULL);
+    } else {
+        route(fd, &r, body, body_len);
+    }
+
+    free(body);
+    close(fd);
+    return NULL;
+}
+
+static void *http_accept(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        struct sockaddr_in addr;
+        socklen_t alen = sizeof addr;
+        int fd = accept(g_listen, (struct sockaddr *)&addr, &alen);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        struct timeval tv;
+        tv.tv_sec = 15;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+        hconn_t *c = (hconn_t *)calloc(1, sizeof *c);
+        if (!c) {
+            close(fd);
+            continue;
+        }
+        c->fd = fd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, http_conn, c) != 0) {
+            close(fd);
+            free(c);
+            continue;
+        }
+        pthread_detach(th);
+    }
+    return NULL;
+}
+
+int http_server_start(const char *bind_addr, int port, const char *web_root) {
+    if (g_started) return 0;
+    if (web_root && *web_root) str_copy(g_webroot, sizeof g_webroot, web_root);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = (bind_addr && *bind_addr && !str_eq(bind_addr, "0.0.0.0"))
+                               ? inet_addr(bind_addr)
+                               : INADDR_ANY;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    if (listen(fd, 64) != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+
+    g_listen = fd;
+    g_stop = 0;
+    worker_pool_register_fd(fd);
+    if (pthread_create(&g_accept, NULL, http_accept, NULL) != 0) {
+        worker_pool_unregister_fd(fd);
+        close(fd);
+        g_listen = -1;
+        return -1;
+    }
+    g_started = 1;
+    LOGI("HTTP 服务已启动 %s:%d（静态目录 %s）", bind_addr ? bind_addr : "0.0.0.0", port, g_webroot);
+    return 0;
+}
+
+void http_server_stop(void) {
+    if (!g_started) return;
+    g_stop = 1;
+    if (g_listen >= 0) {
+        shutdown(g_listen, SHUT_RDWR);
+        close(g_listen);
+        worker_pool_unregister_fd(g_listen);
+        g_listen = -1;
+    }
+    pthread_join(g_accept, NULL);
+    g_started = 0;
+}

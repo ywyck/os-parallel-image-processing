@@ -1,0 +1,1375 @@
+/* state.c —— 服务端全局状态、作业提交、事件、查询与管理操作（同学 A）
+ *
+ * 约定
+ *   - 除 srv_submit / srv_job_input / 管理操作外，本文件导出的"查询"函数
+ *     内部自行加锁，调用方不得持锁调用。
+ *   - 队列与尝试记录函数（q_* / srv_attempt_*）要求调用方已持锁。
+ *   - srv_emit 使用独立的 ev_lock，允许在持有 lock 时调用。
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "server.h"
+
+#include "fs.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static server_t G;
+
+server_t *srv(void) { return &G; }
+
+/* =====================================================================
+ *                          名称转换
+ * ===================================================================== */
+
+const char *srv_state_name(int state) {
+    switch (state) {
+        case JOB_QUEUED:     return "queued";
+        case JOB_RUNNING:    return "running";
+        case JOB_COMPLETING: return "completing";
+        case JOB_COMPLETED:  return "completed";
+        case JOB_FAILED:     return "failed";
+        default:             return "unknown";
+    }
+}
+
+const char *srv_tile_state_name(int state) {
+    switch (state) {
+        case TILE_QUEUED:     return "queued";
+        case TILE_RUNNING:    return "running";
+        case TILE_COMMITTING: return "committing";
+        case TILE_DONE:       return "done";
+        default:              return "unknown";
+    }
+}
+
+const char *srv_policy_name(int policy) {
+    switch (policy) {
+        case POLICY_PRIORITY: return "priority";
+        case POLICY_FIFO:     return "fifo";
+        case POLICY_PREEMPT:  return "preempt";
+        default:              return "unknown";
+    }
+}
+
+const char *srv_attempt_name(int status) {
+    switch (status) {
+        case ATT_RUNNING:     return "running";
+        case ATT_OK:          return "ok";
+        case ATT_WORKER_EXIT: return "worker_exit";
+        case ATT_TIMEOUT:     return "timeout";
+        case ATT_STALE:       return "stale";
+        case ATT_INVALID:     return "invalid";
+        case ATT_PREEMPT:     return "preempt";
+        case ATT_ABORTED:     return "aborted";
+        default:              return "unknown";
+    }
+}
+
+const char *srv_worker_state_name(int state) {
+    switch (state) {
+        case WS_NONE:     return "none";
+        case WS_STARTING: return "starting";
+        case WS_IDLE:     return "idle";
+        case WS_BUSY:     return "busy";
+        case WS_DEAD:     return "dead";
+        default:          return "unknown";
+    }
+}
+
+static void seterr(char *err, size_t n, const char *fmt, ...) {
+    if (!err || !n) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, n, fmt, ap);
+    va_end(ap);
+}
+
+/* =====================================================================
+ *                          JSON 辅助
+ * ===================================================================== */
+
+void json_str(buf_t *b, const char *s) {
+    if (!s) s = "";
+    buf_append_str(b, "\"");
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"':  buf_append_str(b, "\\\""); break;
+            case '\\': buf_append_str(b, "\\\\"); break;
+            case '\n': buf_append_str(b, "\\n"); break;
+            case '\r': buf_append_str(b, "\\r"); break;
+            case '\t': buf_append_str(b, "\\t"); break;
+            default:
+                if (*p < 0x20) buf_printf(b, "\\u%04x", (unsigned)*p);
+                else buf_append(b, p, 1);
+        }
+    }
+    buf_append_str(b, "\"");
+}
+
+void json_kv_str(buf_t *b, const char *k, const char *v) {
+    buf_printf(b, "\"%s\": ", k);
+    json_str(b, v);
+}
+
+void json_kv_int(buf_t *b, const char *k, long v) { buf_printf(b, "\"%s\": %ld", k, v); }
+void json_kv_u64(buf_t *b, const char *k, uint64_t v) { buf_printf(b, "\"%s\": %llu", k, (unsigned long long)v); }
+
+/* =====================================================================
+ *                          输入图像缓存
+ * ===================================================================== */
+
+#define IC_MAX 6
+
+static struct {
+    int      valid;
+    uint32_t job_id;
+    img_t    img;
+    uint64_t last_ms;
+} IC[IC_MAX];
+
+static void input_cache_clear(void) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->input_lock);
+    for (int i = 0; i < IC_MAX; i++) {
+        if (IC[i].valid) {
+            img_free(&IC[i].img);
+            IC[i].valid = 0;
+        }
+    }
+    pthread_mutex_unlock(&s->input_lock);
+}
+
+int srv_job_input(uint32_t job_id, img_t *out) {
+    server_t *s = srv();
+    char path[SRV_PATH_MAX];
+
+    pthread_mutex_lock(&s->lock);
+    job_t *j = srv_find_job(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&s->lock);
+        return -ENOENT;
+    }
+    str_copy(path, sizeof path, j->input_path);
+    pthread_mutex_unlock(&s->lock);
+
+    pthread_mutex_lock(&s->input_lock);
+    for (int i = 0; i < IC_MAX; i++) {
+        if (IC[i].valid && IC[i].job_id == job_id) {
+            IC[i].last_ms = now_ms();
+            int rc = img_clone(&IC[i].img, out);
+            pthread_mutex_unlock(&s->input_lock);
+            return rc;
+        }
+    }
+
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int rc = fs_read_verified(path, (void **)&data, &len);
+    if (rc != 0) {
+        pthread_mutex_unlock(&s->input_lock);
+        LOGW("读取作业 %u 输入失败: %s", job_id, fs_strerror(rc));
+        return rc;
+    }
+    img_t tmp;
+    memset(&tmp, 0, sizeof tmp);
+    rc = img_from_mem(data, len, &tmp, NULL);
+    free(data);
+    if (rc != 0) {
+        pthread_mutex_unlock(&s->input_lock);
+        return rc;
+    }
+
+    int slot = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < IC_MAX; i++) {
+        if (!IC[i].valid) { slot = i; break; }
+        if (IC[i].last_ms < oldest) { oldest = IC[i].last_ms; slot = i; }
+    }
+    if (IC[slot].valid) img_free(&IC[slot].img);
+    IC[slot].valid = 1;
+    IC[slot].job_id = job_id;
+    IC[slot].img = tmp;
+    IC[slot].last_ms = now_ms();
+
+    rc = img_clone(&tmp, out);
+    pthread_mutex_unlock(&s->input_lock);
+    return rc;
+}
+
+/* =====================================================================
+ *                          作业对象
+ * ===================================================================== */
+
+job_t *srv_find_job(uint32_t job_id) {
+    server_t *s = srv();
+    for (int i = 0; i < s->job_count; i++)
+        if (s->jobs[i] && s->jobs[i]->id == job_id) return s->jobs[i];
+    return NULL;
+}
+
+int srv_job_access(uint32_t job_id, const char *user, int role) {
+    server_t *s = srv();
+    int rc = -ENOENT;
+    pthread_mutex_lock(&s->lock);
+    job_t *j = srv_find_job(job_id);
+    if (j) {
+        if (role == ROLE_ADMIN || (user && str_eq(j->owner, user))) rc = 0;
+        else rc = -EACCES;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
+void srv_job_free(job_t *job) {    if (!job) return;
+    attempt_rec_t *a = job->attempts;
+    while (a) {
+        attempt_rec_t *n = a->next;
+        free(a);
+        a = n;
+    }
+    free(job->tiles);
+    free(job);
+}
+
+attempt_rec_t *srv_attempt_begin(job_t *job, uint32_t tile_idx, uint32_t attempt, int slot, int pid,
+                                 uint64_t dispatch_ms) {
+    attempt_rec_t *r = (attempt_rec_t *)calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->job_id = job->id;
+    r->tile_idx = tile_idx;
+    r->attempt = attempt;
+    r->slot = slot;
+    r->pid = pid;
+    r->dispatch_ms = dispatch_ms;
+    r->status = ATT_RUNNING;
+    r->next = job->attempts;
+    job->attempts = r;
+    job->attempt_count++;
+    return r;
+}
+
+void srv_attempt_end(job_t *job, attempt_rec_t *rec, int status, const char *reason) {
+    if (!rec) return;
+    rec->end_ms = now_ms();
+    rec->status = status;
+    str_copy(rec->reason, sizeof rec->reason, reason ? reason : "");
+    persist_attempt_log(job->id, rec);
+}
+
+/* =====================================================================
+ *                          就绪队列
+ * ===================================================================== */
+
+void q_push(uint32_t job_id, uint32_t tile_idx, int priority) {
+    server_t *s = srv();
+    qentry_t *e = (qentry_t *)calloc(1, sizeof *e);
+    if (!e) return;
+    e->job_id = job_id;
+    e->tile_idx = tile_idx;
+    e->priority = priority;
+    e->seq = ++s->qseq;
+    e->prev = s->qtail;
+    if (s->qtail) s->qtail->next = e; else s->qhead = e;
+    s->qtail = e;
+    s->qlen++;
+}
+
+static void q_unlink(qentry_t *e) {
+    server_t *s = srv();
+    if (e->prev) e->prev->next = e->next; else s->qhead = e->next;
+    if (e->next) e->next->prev = e->prev; else s->qtail = e->prev;
+    e->prev = e->next = NULL;
+    s->qlen--;
+}
+
+qentry_t *q_pop_best(void) {
+    server_t *s = srv();
+    if (!s->qhead) return NULL;
+    qentry_t *best = s->qhead;
+    for (qentry_t *e = s->qhead->next; e; e = e->next) {
+        if (s->policy == POLICY_FIFO) {
+            if (e->seq < best->seq) best = e;
+        } else {
+            if (e->priority > best->priority ||
+                (e->priority == best->priority && e->seq < best->seq))
+                best = e;
+        }
+    }
+    q_unlink(best);
+    return best;
+}
+
+int q_remove_job(uint32_t job_id) {
+    server_t *s = srv();
+    int n = 0;
+    qentry_t *e = s->qhead;
+    while (e) {
+        qentry_t *next = e->next;
+        if (e->job_id == job_id) {
+            q_unlink(e);
+            free(e);
+            n++;
+        }
+        e = next;
+    }
+    return n;
+}
+
+void q_clear(void) {
+    server_t *s = srv();
+    qentry_t *e = s->qhead;
+    while (e) {
+        qentry_t *n = e->next;
+        free(e);
+        e = n;
+    }
+    s->qhead = s->qtail = NULL;
+    s->qlen = 0;
+}
+
+int q_count_priority(int priority) {
+    server_t *s = srv();
+    int n = 0;
+    for (qentry_t *e = s->qhead; e; e = e->next)
+        if (e->priority == priority) n++;
+    return n;
+}
+
+/* =====================================================================
+ *                          事件
+ * ===================================================================== */
+
+void srv_emit(const char *type, uint32_t job_id, uint32_t tile_idx, uint32_t attempt, int slot,
+              int pid, const char *fmt, ...) {
+    server_t *s = srv();
+    if (!s->events) return;
+
+    event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.ts_ms = now_ms();
+    str_copy(ev.type, sizeof ev.type, type ? type : "EVENT");
+    ev.job_id = job_id;
+    ev.tile_idx = tile_idx;
+    ev.attempt = attempt;
+    ev.slot = slot;
+    ev.pid = pid;
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(ev.detail, sizeof ev.detail, fmt, ap);
+        va_end(ap);
+    }
+
+    pthread_mutex_lock(&s->ev_lock);
+    ev.seq = ++s->event_total;
+    s->events[s->event_head] = ev;
+    s->event_head = (s->event_head + 1) % s->event_cap;
+    if (s->event_count < s->event_cap) s->event_count++;
+    pthread_mutex_unlock(&s->ev_lock);
+
+    if (fs_is_mounted()) persist_event_log(&ev);
+}
+
+/* =====================================================================
+ *                          生命周期
+ * ===================================================================== */
+
+int srv_init(const server_config_t *cfg) {
+    server_t *s = srv();
+    memset(s, 0, sizeof *s);
+    pthread_mutex_init(&s->lock, NULL);
+    pthread_mutex_init(&s->ev_lock, NULL);
+    pthread_mutex_init(&s->log_lock, NULL);
+    pthread_mutex_init(&s->input_lock, NULL);
+
+    s->cfg = *cfg;
+    if (s->cfg.workers < 1) s->cfg.workers = 1;
+    if (s->cfg.workers > WORKER_MAX) s->cfg.workers = WORKER_MAX;
+    if (s->cfg.tile_size < 8) s->cfg.tile_size = 64;
+    if (s->cfg.max_retries < 1) s->cfg.max_retries = SRV_MAX_RETRIES;
+    if (s->cfg.heartbeat_timeout_ms < 200) s->cfg.heartbeat_timeout_ms = 2000;
+    if (s->cfg.task_timeout_ms < 1000) s->cfg.task_timeout_ms = 60000;
+    s->policy = cfg->policy;
+    s->demo_delay_ms = cfg->demo_delay_ms;
+    s->next_job_id = 1;
+    s->event_cap = SRV_EVENT_CAP;
+    s->events = (event_t *)calloc((size_t)s->event_cap, sizeof(event_t));
+    if (!s->events) return -ENOMEM;
+
+    if (!fs_is_mounted()) {
+        if (access(s->cfg.image_path, F_OK) != 0) {
+            if (!s->cfg.auto_init) {
+                LOGE("镜像不存在且未开启自动格式化: %s", s->cfg.image_path);
+                return -ENOENT;
+            }
+            uint32_t blocks = (uint32_t)((uint64_t)s->cfg.image_mb * 1024u * 1024u / FS_BLOCK_SIZE);
+            if (blocks < 64) blocks = 64;
+            int rc = fs_format(s->cfg.image_path, blocks, s->cfg.image_inodes);
+            if (rc != 0) {
+                LOGE("格式化镜像失败: %s", fs_strerror(rc));
+                return rc;
+            }
+            LOGI("已自动格式化新镜像 %s（%u 块, %u inode）", s->cfg.image_path, blocks,
+                 s->cfg.image_inodes);
+        }
+        int rc = fs_mount(s->cfg.image_path);
+        if (rc != 0) {
+            LOGE("挂载镜像失败: %s（可用 tools/fsck --repair 修复）", fs_strerror(rc));
+            return rc;
+        }
+    }
+
+    fs_mkdir_p(SRV_DIR_META);
+    fs_mkdir_p(SRV_DIR_LOGS);
+    fs_mkdir_p(SRV_DIR_JOBS);
+    fs_cache_configure((uint32_t)(s->cfg.cache_blocks > 0 ? s->cfg.cache_blocks : 0));
+    auth_init_users();
+
+    uint32_t nid = 0;
+    if (persist_load_next_job_id(&nid) == 0 && nid > 0) s->next_job_id = nid;
+
+    int resumed = persist_resume_all();
+
+    s->start_ms = now_ms();
+    s->running = 1;
+    LOGI("服务端初始化完成: image=%s workers=%d tile=%d policy=%s 恢复作业=%d next_id=%u",
+         s->cfg.image_path, s->cfg.workers, s->cfg.tile_size, srv_policy_name(s->policy), resumed,
+         s->next_job_id);
+    return 0;
+}
+
+int srv_start(void) {
+    server_t *s = srv();
+    worker_pool_init();
+
+    pthread_mutex_lock(&s->lock);
+    s->worker_count = s->cfg.workers;
+    for (int i = 0; i < s->worker_count; i++) {
+        srv_worker_t *w = &s->workers[i];
+        memset(w, 0, sizeof *w);
+        w->slot = i;
+        w->state = WS_STARTING;
+        w->started_ms = now_ms();
+    }
+    pthread_mutex_unlock(&s->lock);
+
+    for (int i = 0; i < s->worker_count; i++) sched_spawn_worker(i, 0);
+
+    if (sched_start() != 0) return -1;
+
+    if (s->cfg.tcp_port > 0) {
+        if (tcp_server_start(s->cfg.bind_addr, s->cfg.tcp_port) != 0)
+            LOGW("TCP 服务启动失败（端口 %d）", s->cfg.tcp_port);
+    }
+    if (s->cfg.http_port > 0) {
+        if (http_server_start(s->cfg.bind_addr, s->cfg.http_port, s->cfg.web_root) != 0)
+            LOGW("HTTP 服务启动失败（端口 %d）", s->cfg.http_port);
+    }
+    srv_emit("SERVER_START", 0, 0, 0, -1, 0, "workers=%d tile=%d policy=%s", s->cfg.workers,
+             s->cfg.tile_size, srv_policy_name(s->policy));
+    return 0;
+}
+
+void srv_shutdown(void) {
+    server_t *s = srv();
+    if (!s->running) return;
+
+    pthread_mutex_lock(&s->lock);
+    s->shutting_down = 1;
+    s->paused = 1;
+    pthread_mutex_unlock(&s->lock);
+
+    tcp_server_stop();
+    http_server_stop();
+    sched_stop();
+    worker_pool_shutdown();
+
+    srv_emit("SERVER_STOP", 0, 0, 0, -1, 0, "graceful shutdown");
+    fs_sync();
+    fs_unmount();
+
+    pthread_mutex_lock(&s->lock);
+    for (int i = 0; i < s->job_count; i++) {
+        srv_job_free(s->jobs[i]);
+        s->jobs[i] = NULL;
+    }
+    s->job_count = 0;
+    q_clear();
+    pthread_mutex_unlock(&s->lock);
+
+    input_cache_clear();
+    free(s->events);
+    s->events = NULL;
+    s->running = 0;
+}
+
+void srv_reset_jobs(void) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    for (int i = 0; i < s->job_count; i++) {
+        srv_job_free(s->jobs[i]);
+        s->jobs[i] = NULL;
+    }
+    s->job_count = 0;
+    s->next_job_id = 1;
+    q_clear();
+    s->qseq = 0;
+    memset(&s->metrics, 0, sizeof s->metrics);
+    memset(s->workers, 0, sizeof s->workers);
+    s->worker_count = 0;
+    pthread_mutex_unlock(&s->lock);
+    input_cache_clear();
+}
+
+/* =====================================================================
+ *                          作业提交
+ * ===================================================================== */
+
+int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t op, int priority,
+               uint32_t *job_id_out, char *err, size_t err_len) {
+    server_t *s = srv();
+    seterr(err, err_len, "");
+
+    if (!op_is_valid(op)) {
+        seterr(err, err_len, "未知处理操作");
+        return -EINVAL;
+    }
+    if (priority != 0) priority = 1;
+
+    img_t img;
+    memset(&img, 0, sizeof img);
+    int rc = img_from_mem(img_data, img_len, &img, NULL);
+    if (rc != 0) {
+        seterr(err, err_len, "无法解析图像（仅支持 PPM/PGM/24 位 BMP）");
+        return rc;
+    }
+    if (img.w <= 0 || img.h <= 0 || img.channels <= 0) {
+        img_free(&img);
+        seterr(err, err_len, "图像尺寸非法");
+        return -EINVAL;
+    }
+
+    int tile_size = s->cfg.tile_size;
+    tile_t *plan = NULL;
+    int n = 0;
+    rc = img_plan_tiles(img.w, img.h, tile_size, &plan, &n);
+    if (rc != 0 || n <= 0) {
+        img_free(&img);
+        seterr(err, err_len, "切块失败");
+        return rc ? rc : -EINVAL;
+    }
+    if (n > SRV_MAX_TILES) {
+        img_free_tiles(plan);
+        img_free(&img);
+        seterr(err, err_len, "图块数 %d 超过上限 %d，请增大块边长", n, SRV_MAX_TILES);
+        return -E2BIG;
+    }
+
+    /* 1) 锁内分配编号 */
+    pthread_mutex_lock(&s->lock);
+    if (s->job_count >= SRV_MAX_JOBS) {
+        pthread_mutex_unlock(&s->lock);
+        img_free_tiles(plan);
+        img_free(&img);
+        seterr(err, err_len, "作业数量已达上限 %d", SRV_MAX_JOBS);
+        return -ENOSPC;
+    }
+    uint32_t id = s->next_job_id++;
+    pthread_mutex_unlock(&s->lock);
+
+    /* 2) 构造作业对象（尚未挂入全局表，其他线程看不到） */
+    job_t *job = (job_t *)calloc(1, sizeof *job);
+    if (!job) {
+        img_free_tiles(plan);
+        img_free(&img);
+        seterr(err, err_len, "内存不足");
+        return -ENOMEM;
+    }
+    uint64_t tnow = now_ms();
+    job->id = id;
+    str_copy(job->owner, sizeof job->owner, owner && *owner ? owner : "anonymous");
+    job->op = op;
+    job->priority = priority;
+    job->w = img.w;
+    job->h = img.h;
+    job->channels = img.channels;
+    job->tile_size = tile_size;
+    job->total = n;
+    job->grid_x = (img.w + tile_size - 1) / tile_size;
+    job->grid_y = (img.h + tile_size - 1) / tile_size;
+    job->state = JOB_QUEUED;
+    job->submit_ms = tnow;
+    snprintf(job->input_path, sizeof job->input_path, "%s/%u/input.img", SRV_DIR_JOBS, id);
+    snprintf(job->result_path, sizeof job->result_path, "%s/%u/result.img", SRV_DIR_JOBS, id);
+
+    job->tiles = (srv_tile_t *)calloc((size_t)n, sizeof(srv_tile_t));
+    if (!job->tiles) {
+        free(job);
+        img_free_tiles(plan);
+        img_free(&img);
+        seterr(err, err_len, "内存不足");
+        return -ENOMEM;
+    }
+    for (int i = 0; i < n; i++) {
+        srv_tile_t *t = &job->tiles[i];
+        t->idx = (uint32_t)i;
+        t->x = plan[i].x;
+        t->y = plan[i].y;
+        t->w = plan[i].w;
+        t->h = plan[i].h;
+        t->state = TILE_QUEUED;
+        t->slot = -1;
+        t->pid = -1;
+        t->enqueue_ms = tnow;
+    }
+    img_free_tiles(plan);
+    img_free(&img);
+
+    /* 3) 锁外持久化：输入图像 + 参数文件 + 编号水位 */
+    persist_next_job_id(id + 1);
+    rc = persist_job_create(job, img_data, img_len);
+    if (rc != 0) {
+        seterr(err, err_len, "持久化作业失败: %s", fs_strerror(rc));
+        srv_job_free(job);
+        return rc;
+    }
+
+    /* 4) 锁内挂表并入队 */
+    pthread_mutex_lock(&s->lock);
+    s->jobs[s->job_count++] = job;
+    s->metrics.jobs_submitted++;
+    sched_enqueue_job(job);
+    pthread_mutex_unlock(&s->lock);
+
+    srv_emit("JOB_SUBMIT", id, 0, 0, -1, 0, "owner=%s op=%s prio=%d %dx%d tiles=%d grid=%dx%d",
+             job->owner, op_name(op), priority, job->w, job->h, job->total, job->grid_x,
+             job->grid_y);
+
+    if (priority) sched_notify_high_priority();
+    if (job_id_out) *job_id_out = id;
+    return 0;
+}
+
+/* =====================================================================
+ *                          查询：JSON
+ * ===================================================================== */
+
+static void job_counts(job_t *j, int *queued, int *running, int *done, long *retries) {
+    int q = 0, r = 0, d = 0;
+    long rt = 0;
+    for (int i = 0; i < j->total; i++) {
+        switch (j->tiles[i].state) {
+            case TILE_QUEUED:  q++; break;
+            case TILE_RUNNING:
+            case TILE_COMMITTING: r++; break;
+            case TILE_DONE:    d++; break;
+        }
+        rt += (long)j->tiles[i].retries;
+    }
+    if (queued) *queued = q;
+    if (running) *running = r;
+    if (done) *done = d;
+    if (retries) *retries = rt;
+}
+
+static void job_summary_json(buf_t *out, job_t *j) {
+    int queued, running, done;
+    long retries;
+    job_counts(j, &queued, &running, &done, &retries);
+    uint64_t now = now_ms();
+    buf_printf(out, "\n    {\"id\": %u, \"owner\": ", j->id);
+    json_str(out, j->owner);
+    buf_printf(out, ", \"op\": \"%s\", \"op_desc\": ", op_name(j->op));
+    json_str(out, op_desc(j->op));
+    buf_printf(out,
+               ", \"priority\": %d, \"state\": \"%s\", \"w\": %d, \"h\": %d, \"channels\": %d"
+               ", \"tile_size\": %d, \"grid_x\": %d, \"grid_y\": %d, \"total\": %d"
+               ", \"committed\": %d, \"queued\": %d, \"running\": %d, \"done\": %d"
+               ", \"retries\": %ld, \"resumed\": %d"
+               ", \"submit_ms\": %llu, \"first_dispatch_ms\": %llu, \"done_ms\": %llu"
+               ", \"turnaround_ms\": %llu, \"fail_reason\": ",
+               j->priority, srv_state_name(j->state), j->w, j->h, j->channels, j->tile_size,
+               j->grid_x, j->grid_y, j->total, j->committed, queued, running, done, retries,
+               j->resumed, (unsigned long long)j->submit_ms,
+               (unsigned long long)j->first_dispatch_ms, (unsigned long long)j->done_ms,
+               (unsigned long long)(j->done_ms ? (j->done_ms - j->submit_ms) : (now - j->submit_ms)));
+    json_str(out, j->fail_reason);
+    buf_append_str(out, "}");
+}
+
+static void metrics_json_locked(buf_t *out) {
+    server_t *s = srv();
+    metrics_t *m = &s->metrics;
+    buf_printf(out,
+               "  \"metrics\": {\n"
+               "    \"jobs_submitted\": %llu, \"jobs_completed\": %llu, \"jobs_failed\": %llu"
+               ", \"jobs_resumed\": %llu\n"
+               "    , \"tiles_dispatched\": %llu, \"tiles_committed\": %llu, \"tiles_failed\": %llu"
+               ", \"tiles_retried\": %llu, \"stale_results\": %llu\n"
+               "    , \"worker_deaths\": %llu, \"worker_respawns\": %llu, \"preemptions\": %llu"
+               ", \"policy_switches\": %llu\n"
+               "    , \"avg_wait_high_ms\": %llu, \"avg_wait_normal_ms\": %llu"
+               ", \"avg_turnaround_ms\": %llu\n"
+               "  }",
+               (unsigned long long)m->jobs_submitted, (unsigned long long)m->jobs_completed,
+               (unsigned long long)m->jobs_failed, (unsigned long long)m->jobs_resumed,
+               (unsigned long long)m->tiles_dispatched, (unsigned long long)m->tiles_committed,
+               (unsigned long long)m->tiles_failed, (unsigned long long)m->tiles_retried,
+               (unsigned long long)m->stale_results, (unsigned long long)m->worker_deaths,
+               (unsigned long long)m->worker_respawns, (unsigned long long)m->preemptions,
+               (unsigned long long)m->policy_switches,
+               (unsigned long long)(m->cnt_wait_high ? m->sum_wait_high_ms / m->cnt_wait_high : 0),
+               (unsigned long long)(m->cnt_wait_normal ? m->sum_wait_normal_ms / m->cnt_wait_normal : 0),
+               (unsigned long long)(m->jobs_completed ? m->sum_turnaround_ms / m->jobs_completed : 0));
+}
+
+void srv_metrics_json(buf_t *out) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    buf_append_str(out, "{\n");
+    metrics_json_locked(out);
+    buf_append_str(out, "\n}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
+void srv_state_json(buf_t *out) {
+    server_t *s = srv();
+    uint64_t now = now_ms();
+    uint64_t mono = mono_ms();
+
+    pthread_mutex_lock(&s->ev_lock);
+    uint64_t evseq = s->event_total;
+    pthread_mutex_unlock(&s->ev_lock);
+
+    pthread_mutex_lock(&s->lock);
+    buf_append_str(out, "{\n");
+    buf_printf(out, "  \"now_ms\": %llu,\n", (unsigned long long)now);
+    buf_printf(out, "  \"start_ms\": %llu,\n", (unsigned long long)s->start_ms);
+    buf_printf(out, "  \"uptime_ms\": %llu,\n", (unsigned long long)(now - s->start_ms));
+    buf_printf(out, "  \"policy\": \"%s\",\n", srv_policy_name(s->policy));
+    buf_printf(out, "  \"paused\": %s,\n", s->paused ? "true" : "false");
+    buf_printf(out, "  \"demo_delay_ms\": %d,\n", s->demo_delay_ms);
+    buf_printf(out, "  \"tile_size\": %d,\n", s->cfg.tile_size);
+    buf_printf(out, "  \"max_retries\": %d,\n", s->cfg.max_retries);
+    buf_printf(out, "  \"task_timeout_ms\": %d,\n", s->cfg.task_timeout_ms);
+    buf_printf(out, "  \"heartbeat_timeout_ms\": %d,\n", s->cfg.heartbeat_timeout_ms);
+    buf_printf(out, "  \"queue\": {\"len\": %d, \"high\": %d, \"normal\": %d},\n", s->qlen,
+               q_count_priority(1), q_count_priority(0));
+
+    buf_append_str(out, "  \"workers\": [");
+    for (int i = 0; i < s->worker_count; i++) {
+        srv_worker_t *w = &s->workers[i];
+        if (i) buf_append_str(out, ",");
+        buf_printf(out,
+                   "\n    {\"slot\": %d, \"pid\": %d, \"state\": \"%s\", \"job_id\": %u"
+                   ", \"tile_idx\": %u, \"attempt\": %u, \"tasks_done\": %d, \"respawns\": %d"
+                   ", \"started_ms\": %llu, \"busy_ms\": %llu, \"since_seen_ms\": %llu}",
+                   w->slot, w->pid, srv_worker_state_name(w->state), w->job_id, w->tile_idx,
+                   w->attempt, w->tasks_done, w->respawns, (unsigned long long)w->started_ms,
+                   (unsigned long long)(w->state == WS_BUSY ? (now - w->dispatch_ms) : 0),
+                   (unsigned long long)(w->last_seen_ms ? (mono - w->last_seen_ms) : 0));
+    }
+    buf_append_str(out, "\n  ],\n");
+
+    buf_append_str(out, "  \"jobs\": [");
+    for (int i = 0; i < s->job_count; i++) {
+        if (i) buf_append_str(out, ",");
+        job_summary_json(out, s->jobs[i]);
+    }
+    buf_append_str(out, "\n  ],\n");
+
+    metrics_json_locked(out);
+    buf_append_str(out, ",\n");
+
+    fs_cache_stats_t cs;
+    memset(&cs, 0, sizeof cs);
+    fs_cache_get_stats(&cs);
+    double hr = cs.accesses ? (double)cs.hits / (double)cs.accesses : 0.0;
+    buf_printf(out,
+               "  \"cache\": {\"capacity\": %u, \"used\": %u, \"accesses\": %llu, \"hits\": %llu"
+               ", \"misses\": %llu, \"evictions\": %llu, \"writes\": %llu, \"hit_rate\": %.4f},\n",
+               cs.capacity, cs.used, (unsigned long long)cs.accesses, (unsigned long long)cs.hits,
+               (unsigned long long)cs.misses, (unsigned long long)cs.evictions,
+               (unsigned long long)cs.writes, hr);
+
+    fs_space_t sp;
+    memset(&sp, 0, sizeof sp);
+    fs_statfs(&sp);
+    buf_printf(out,
+               "  \"fs\": {\"block_size\": %u, \"total_blocks\": %u, \"free_blocks\": %u"
+               ", \"inode_count\": %u, \"free_inodes\": %u},\n",
+               sp.block_size, sp.total_blocks, sp.free_blocks, sp.inode_count, sp.free_inodes);
+
+    buf_printf(out, "  \"event_seq\": %llu\n", (unsigned long long)evseq);
+    buf_append_str(out, "}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
+void srv_list_jobs_json(const char *owner_or_null, buf_t *out) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    buf_append_str(out, "{\n  \"jobs\": [");
+    int first = 1;
+    for (int i = 0; i < s->job_count; i++) {
+        job_t *j = s->jobs[i];
+        if (owner_or_null && *owner_or_null && !str_eq(j->owner, owner_or_null)) continue;
+        if (!first) buf_append_str(out, ",");
+        first = 0;
+        job_summary_json(out, j);
+    }
+    buf_append_str(out, "\n  ]\n}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
+void srv_job_json(uint32_t job_id, buf_t *out) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    job_t *j = srv_find_job(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&s->lock);
+        buf_append_str(out, "{\n  \"error\": \"not found\"\n}\n");
+        return;
+    }
+    buf_append_str(out, "{\n  \"job\":");
+    job_summary_json(out, j);
+    buf_printf(out, ",\n  \"attempt_count\": %d,\n  \"tiles\": [", j->attempt_count);
+    for (int i = 0; i < j->total; i++) {
+        srv_tile_t *t = &j->tiles[i];
+        if (i) buf_append_str(out, ",");
+        buf_printf(out,
+                   "\n    {\"idx\": %u, \"x\": %d, \"y\": %d, \"w\": %d, \"h\": %d"
+                   ", \"state\": \"%s\", \"attempt\": %u, \"slot\": %d, \"pid\": %d"
+                   ", \"committed\": %d, \"crc\": %u, \"retries\": %u"
+                   ", \"enqueue_ms\": %llu, \"dispatch_ms\": %llu, \"end_ms\": %llu"
+                   ", \"wait_ms\": %llu, \"run_ms\": %llu}",
+                   t->idx, t->x, t->y, t->w, t->h, srv_tile_state_name(t->state), t->attempt,
+                   t->slot, t->pid, t->committed, t->crc, t->retries,
+                   (unsigned long long)t->enqueue_ms, (unsigned long long)t->dispatch_ms,
+                   (unsigned long long)t->end_ms,
+                   (unsigned long long)(t->dispatch_ms ? t->dispatch_ms - t->enqueue_ms : 0),
+                   (unsigned long long)((t->dispatch_ms && t->end_ms) ? t->end_ms - t->dispatch_ms : 0));
+    }
+    buf_append_str(out, "\n  ]\n}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
+void srv_tile_history_json(uint32_t job_id, uint32_t tile_idx, buf_t *out) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    job_t *j = srv_find_job(job_id);
+    if (!j || (int)tile_idx >= j->total) {
+        pthread_mutex_unlock(&s->lock);
+        buf_append_str(out, "{\n  \"error\": \"not found\"\n}\n");
+        return;
+    }
+    srv_tile_t *t = &j->tiles[tile_idx];
+    buf_printf(out, "{\n  \"job_id\": %u, \"tile_idx\": %u, \"x\": %d, \"y\": %d, \"w\": %d"
+                    ", \"h\": %d, \"state\": \"%s\", \"committed\": %d, \"crc\": %u"
+                    ", \"retries\": %u, \"attempts\": [",
+               job_id, tile_idx, t->x, t->y, t->w, t->h, srv_tile_state_name(t->state),
+               t->committed, t->crc, t->retries);
+    int first = 1;
+    for (attempt_rec_t *a = j->attempts; a; a = a->next) {
+        if (a->tile_idx != tile_idx) continue;
+        if (!first) buf_append_str(out, ",");
+        first = 0;
+        buf_printf(out,
+                   "\n    {\"attempt\": %u, \"slot\": %d, \"pid\": %d, \"status\": \"%s\""
+                   ", \"dispatch_ms\": %llu, \"end_ms\": %llu, \"elapsed_ms\": %llu, \"reason\": ",
+                   a->attempt, a->slot, a->pid, srv_attempt_name(a->status),
+                   (unsigned long long)a->dispatch_ms, (unsigned long long)a->end_ms,
+                   (unsigned long long)(a->end_ms ? a->end_ms - a->dispatch_ms : 0));
+        json_str(out, a->reason);
+        buf_append_str(out, "}");
+    }
+    buf_append_str(out, "\n  ]\n}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
+void srv_events_json(uint64_t since_seq, buf_t *out) {
+    server_t *s = srv();
+    buf_append_str(out, "{\n  \"events\": [");
+    pthread_mutex_lock(&s->ev_lock);
+    int n = s->event_count;
+    int start = (s->event_head - n + s->event_cap) % s->event_cap;
+    int first = 1;
+    uint64_t last = since_seq;
+    for (int i = 0; i < n; i++) {
+        event_t *ev = &s->events[(start + i) % s->event_cap];
+        if (ev->seq <= since_seq) continue;
+        if (!first) buf_append_str(out, ",");
+        first = 0;
+        buf_printf(out, "\n    {\"seq\": %llu, \"ts_ms\": %llu, \"type\": ",
+                   (unsigned long long)ev->seq, (unsigned long long)ev->ts_ms);
+        json_str(out, ev->type);
+        buf_printf(out, ", \"job_id\": %u, \"tile_idx\": %u, \"attempt\": %u, \"slot\": %d"
+                        ", \"pid\": %d, \"detail\": ",
+                   ev->job_id, ev->tile_idx, ev->attempt, ev->slot, ev->pid);
+        json_str(out, ev->detail);
+        buf_append_str(out, "}");
+        if (ev->seq > last) last = ev->seq;
+    }
+    uint64_t total = s->event_total;
+    pthread_mutex_unlock(&s->ev_lock);
+    buf_printf(out, "\n  ],\n  \"last_seq\": %llu,\n  \"total\": %llu\n}\n",
+               (unsigned long long)last, (unsigned long long)total);
+}
+
+/* =====================================================================
+ *                          终端文本报告
+ * ===================================================================== */
+
+static void pad_str(buf_t *out, const char *s, int width) {
+    int len = (int)strlen(s);
+    buf_append_str(out, s);
+    for (int i = len; i < width; i++) buf_append_str(out, " ");
+}
+
+static void pad_int(buf_t *out, long v, int width) {
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%ld", v);
+    pad_str(out, tmp, width);
+}
+
+void srv_summary_text(buf_t *out, const char *user, int role) {
+    server_t *s = srv();
+    uint64_t now = now_ms();
+    uint64_t mono = mono_ms();
+    char tbuf[64];
+
+    pthread_mutex_lock(&s->lock);
+
+    buf_append_str(out, "============ 并行图像处理系统 · 运行状态 ============\n");
+    fmt_time_ms_full(now, tbuf, sizeof tbuf);
+    buf_printf(out, "时间: %s    运行时长: %llu ms\n", tbuf, (unsigned long long)(now - s->start_ms));
+    buf_printf(out, "策略: %-9s 暂停: %-3s 演示延时: %d ms  图块边长: %d  最大重试: %d\n",
+               srv_policy_name(s->policy), s->paused ? "是" : "否", s->demo_delay_ms,
+               s->cfg.tile_size, s->cfg.max_retries);
+
+    buf_append_str(out, "\n[工作进程]\n");
+    buf_append_str(out, "slot  pid     状态      作业  图块  尝试  已完成  重启  忙碌(ms)  失联(ms)\n");
+    for (int i = 0; i < s->worker_count; i++) {
+        srv_worker_t *w = &s->workers[i];
+        pad_int(out, w->slot, 4);
+        buf_append_str(out, "  ");
+        pad_int(out, w->pid, 7);
+        buf_append_str(out, " ");
+        pad_str(out, srv_worker_state_name(w->state), 9);
+        buf_append_str(out, " ");
+        pad_int(out, w->state == WS_BUSY ? (long)w->job_id : 0, 5);
+        buf_append_str(out, " ");
+        pad_int(out, w->state == WS_BUSY ? (long)w->tile_idx : 0, 5);
+        buf_append_str(out, " ");
+        pad_int(out, w->state == WS_BUSY ? (long)w->attempt : 0, 5);
+        buf_append_str(out, " ");
+        pad_int(out, w->tasks_done, 7);
+        buf_append_str(out, " ");
+        pad_int(out, w->respawns, 5);
+        buf_append_str(out, " ");
+        pad_int(out, w->state == WS_BUSY ? (long)(now - w->dispatch_ms) : 0, 9);
+        buf_append_str(out, " ");
+        pad_int(out, w->last_seen_ms ? (long)(mono - w->last_seen_ms) : 0, 8);
+        buf_append_str(out, "\n");
+    }
+
+    buf_printf(out, "\n[就绪队列] 长度=%d  高优先级=%d  普通=%d\n", s->qlen, q_count_priority(1),
+               q_count_priority(0));
+
+    buf_append_str(out, "\n[作业]\n");
+    buf_append_str(out,
+                   "ID   属主        操作    优先级  状态       尺寸      图块  已提交  排队  运行  重试\n");
+    int shown = 0;
+    for (int i = 0; i < s->job_count; i++) {
+        job_t *j = s->jobs[i];
+        if (role != ROLE_ADMIN && user && !str_eq(j->owner, user)) continue;
+        shown++;
+        int queued, running, done;
+        long retries;
+        job_counts(j, &queued, &running, &done, &retries);
+        char sz[32];
+        snprintf(sz, sizeof sz, "%dx%dx%d", j->w, j->h, j->channels);
+        pad_int(out, (long)j->id, 4);
+        buf_append_str(out, " ");
+        pad_str(out, j->owner, 11);
+        buf_append_str(out, " ");
+        pad_str(out, op_name(j->op), 7);
+        buf_append_str(out, " ");
+        pad_str(out, j->priority ? "高" : "普通", 7);
+        buf_append_str(out, " ");
+        pad_str(out, srv_state_name(j->state), 10);
+        buf_append_str(out, " ");
+        pad_str(out, sz, 9);
+        buf_append_str(out, " ");
+        pad_int(out, j->total, 5);
+        buf_append_str(out, " ");
+        pad_int(out, j->committed, 7);
+        buf_append_str(out, " ");
+        pad_int(out, queued, 5);
+        buf_append_str(out, " ");
+        pad_int(out, running, 5);
+        buf_append_str(out, " ");
+        pad_int(out, retries, 5);
+        if (j->resumed) buf_append_str(out, "  [续跑]");
+        if (j->fail_reason[0]) buf_printf(out, "  失败: %s", j->fail_reason);
+        buf_append_str(out, "\n");
+    }
+    if (shown == 0) buf_append_str(out, "（暂无作业）\n");
+    if (role != ROLE_ADMIN)
+        buf_printf(out, "（当前为普通用户 %s，仅显示自己的作业；管理员可查看全部）\n",
+                   user ? user : "");
+
+    metrics_t *m = &s->metrics;
+    buf_append_str(out, "\n[指标]\n");
+    buf_printf(out,
+               "作业: 提交=%llu 完成=%llu 失败=%llu 续跑=%llu\n"
+               "图块: 派发=%llu 提交=%llu 失败=%llu 重试=%llu 过期结果=%llu\n"
+               "进程: 死亡=%llu 补充=%llu 抢占=%llu 策略切换=%llu\n"
+               "等待: 高优先级平均=%llums 普通平均=%llums 作业平均周转=%llums\n",
+               (unsigned long long)m->jobs_submitted, (unsigned long long)m->jobs_completed,
+               (unsigned long long)m->jobs_failed, (unsigned long long)m->jobs_resumed,
+               (unsigned long long)m->tiles_dispatched, (unsigned long long)m->tiles_committed,
+               (unsigned long long)m->tiles_failed, (unsigned long long)m->tiles_retried,
+               (unsigned long long)m->stale_results, (unsigned long long)m->worker_deaths,
+               (unsigned long long)m->worker_respawns, (unsigned long long)m->preemptions,
+               (unsigned long long)m->policy_switches,
+               (unsigned long long)(m->cnt_wait_high ? m->sum_wait_high_ms / m->cnt_wait_high : 0),
+               (unsigned long long)(m->cnt_wait_normal ? m->sum_wait_normal_ms / m->cnt_wait_normal : 0),
+               (unsigned long long)(m->jobs_completed ? m->sum_turnaround_ms / m->jobs_completed : 0));
+
+    fs_cache_stats_t cs;
+    memset(&cs, 0, sizeof cs);
+    fs_cache_get_stats(&cs);
+    fs_space_t sp;
+    memset(&sp, 0, sizeof sp);
+    fs_statfs(&sp);
+    buf_printf(out, "\n[自建文件系统] 数据块 %u/%u 空闲  inode %u/%u 空闲  块大小 %u\n",
+               sp.free_blocks, sp.total_blocks, sp.free_inodes, sp.inode_count, sp.block_size);
+    buf_printf(out, "[LRU 块缓存] 容量=%u 已用=%u 命中=%llu 未命中=%llu 淘汰=%llu 命中率=%.1f%%\n",
+               cs.capacity, cs.used, (unsigned long long)cs.hits, (unsigned long long)cs.misses,
+               (unsigned long long)cs.evictions,
+               cs.accesses ? 100.0 * (double)cs.hits / (double)cs.accesses : 0.0);
+
+    pthread_mutex_unlock(&s->lock);
+}
+
+/* =====================================================================
+ *                          查询：二进制
+ * ===================================================================== */
+
+int srv_tile_pixels(uint32_t job_id, uint32_t tile_idx, int *w, int *h, int *channels,
+                    uint8_t **px) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    job_t *j = srv_find_job(job_id);
+    int ok = (j && (int)tile_idx < j->total && j->tiles[tile_idx].committed);
+    pthread_mutex_unlock(&s->lock);
+    if (!ok) return -ENOENT;
+    return persist_read_tile(job_id, tile_idx, w, h, channels, px, NULL, NULL, NULL);
+}
+
+int srv_image_bmp(uint32_t job_id, int which, uint8_t **data, size_t *len) {
+    server_t *s = srv();
+    img_t img;
+    memset(&img, 0, sizeof img);
+    int rc;
+
+    if (which == 0) {
+        rc = srv_job_input(job_id, &img);
+        if (rc != 0) return rc;
+    } else {
+        char path[SRV_PATH_MAX];
+        pthread_mutex_lock(&s->lock);
+        job_t *j = srv_find_job(job_id);
+        if (!j) {
+            pthread_mutex_unlock(&s->lock);
+            return -ENOENT;
+        }
+        str_copy(path, sizeof path, j->result_path);
+        int done = (j->state == JOB_COMPLETED);
+        pthread_mutex_unlock(&s->lock);
+        if (!done) return -ENOENT;
+
+        uint8_t *raw = NULL;
+        size_t rlen = 0;
+        rc = fs_read_verified(path, (void **)&raw, &rlen);
+        if (rc != 0) return rc;
+        rc = img_from_mem(raw, rlen, &img, NULL);
+        free(raw);
+        if (rc != 0) return rc;
+    }
+
+    rc = img_to_mem(&img, IMG_FMT_BMP, data, len);
+    img_free(&img);
+    return rc;
+}
+
+/* =====================================================================
+ *                          管理操作
+ * ===================================================================== */
+
+int srv_kill_worker(int slot) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    if (slot < 0 || slot >= s->worker_count) {
+        pthread_mutex_unlock(&s->lock);
+        return -EINVAL;
+    }
+    int st = s->workers[slot].state;
+    int pid = s->workers[slot].pid;
+    pthread_mutex_unlock(&s->lock);
+    if (st == WS_NONE || st == WS_DEAD) return -ESRCH;
+
+    int rc = worker_pool_kill(slot, SIGKILL);
+    if (rc == 0) srv_emit("ADMIN_KILL", 0, 0, 0, slot, pid, "管理员终止 worker");
+    return rc;
+}
+
+int srv_set_policy(const char *name) {
+    server_t *s = srv();
+    int p;
+    if (str_eq(name, "priority")) p = POLICY_PRIORITY;
+    else if (str_eq(name, "fifo")) p = POLICY_FIFO;
+    else if (str_eq(name, "preempt")) p = POLICY_PREEMPT;
+    else return -EINVAL;
+
+    pthread_mutex_lock(&s->lock);
+    int old = s->policy;
+    s->policy = p;
+    s->metrics.policy_switches++;
+    pthread_mutex_unlock(&s->lock);
+    srv_emit("POLICY", 0, 0, 0, -1, 0, "%s -> %s", srv_policy_name(old), srv_policy_name(p));
+    if (p == POLICY_PREEMPT) sched_notify_high_priority();
+    return 0;
+}
+
+int srv_set_delay(int ms) {
+    server_t *s = srv();
+    if (ms < 0) ms = 0;
+    if (ms > 20000) ms = 20000;
+    pthread_mutex_lock(&s->lock);
+    s->demo_delay_ms = ms;
+    pthread_mutex_unlock(&s->lock);
+    srv_emit("DELAY", 0, 0, 0, -1, 0, "demo_delay_ms=%d", ms);
+    return 0;
+}
+
+int srv_pause(void) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    s->paused = 1;
+    pthread_mutex_unlock(&s->lock);
+    srv_emit("PAUSE", 0, 0, 0, -1, 0, "调度已暂停");
+    return 0;
+}
+
+int srv_resume(void) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    s->paused = 0;
+    pthread_mutex_unlock(&s->lock);
+    srv_emit("RESUME", 0, 0, 0, -1, 0, "调度已恢复");
+    return 0;
+}
+
+int srv_set_cache(uint32_t blocks) {
+    int rc = fs_cache_configure(blocks);
+    if (rc == 0) srv_emit("CACHE", 0, 0, 0, -1, 0, "cache_blocks=%u", blocks);
+    return rc;
+}
+
+/* ---------------- 备份与恢复 ---------------- */
+
+static int copy_file(const char *src, const char *dst, char *err, size_t err_len) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) {
+        seterr(err, err_len, "无法打开源文件 %s: %s", src, strerror(errno));
+        return -errno;
+    }
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        int e = -errno;
+        seterr(err, err_len, "无法创建目标文件 %s: %s", dst, strerror(errno));
+        close(in);
+        return e;
+    }
+    uint8_t *buf = (uint8_t *)malloc(1 << 20);
+    if (!buf) {
+        close(in);
+        close(out);
+        seterr(err, err_len, "内存不足");
+        return -ENOMEM;
+    }
+    int rc = 0;
+    for (;;) {
+        ssize_t n = read(in, buf, 1 << 20);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            seterr(err, err_len, "读取失败: %s", strerror(errno));
+            break;
+        }
+        if (n == 0) break;
+        if (write_all(out, buf, (size_t)n) != 0) {
+            rc = -EIO;
+            seterr(err, err_len, "写入失败: %s", strerror(errno));
+            break;
+        }
+    }
+    free(buf);
+    if (rc == 0 && fsync(out) != 0) {
+        rc = -errno;
+        seterr(err, err_len, "fsync 失败: %s", strerror(errno));
+    }
+    close(in);
+    if (close(out) != 0 && rc == 0) {
+        rc = -errno;
+        seterr(err, err_len, "关闭失败: %s", strerror(errno));
+    }
+    return rc;
+}
+
+/** 粗校验：文件至少有一个块大，且首 4 字节是文件系统魔数。 */
+static int check_fs_image(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    uint32_t magic = 0;
+    ssize_t n = read(fd, &magic, sizeof magic);
+    struct stat st;
+    int ok = (n == (ssize_t)sizeof magic) && magic == FS_MAGIC && fstat(fd, &st) == 0 &&
+             st.st_size >= (off_t)FS_BLOCK_SIZE;
+    close(fd);
+    return ok ? 0 : -EINVAL;
+}
+
+int srv_backup(const char *path, char *err, size_t err_len) {
+    server_t *s = srv();
+    const char *img = fs_image_path();
+    if (!img) {
+        seterr(err, err_len, "文件系统未挂载");
+        return -EINVAL;
+    }
+
+    int prev;
+    pthread_mutex_lock(&s->lock);
+    prev = s->paused;
+    s->paused = 1;
+    pthread_mutex_unlock(&s->lock);
+
+    fs_sync();
+    int rc = copy_file(img, path, err, err_len);
+
+    pthread_mutex_lock(&s->lock);
+    s->paused = prev;
+    pthread_mutex_unlock(&s->lock);
+
+    if (rc == 0) srv_emit("BACKUP", 0, 0, 0, -1, 0, "path=%s", path);
+    return rc;
+}
+
+int srv_restore(const char *path, char *err, size_t err_len) {
+    server_t *s = srv();
+    const char *img = fs_image_path();
+    if (!img) {
+        seterr(err, err_len, "文件系统未挂载");
+        return -EINVAL;
+    }
+    int rc = check_fs_image(path);
+    if (rc != 0) {
+        seterr(err, err_len, "%s 不是有效的文件系统镜像", path);
+        return rc;
+    }
+
+    pthread_mutex_lock(&s->lock);
+    for (int i = 0; i < s->job_count; i++) {
+        job_state_t st = s->jobs[i]->state;
+        if (st == JOB_RUNNING || st == JOB_COMPLETING) {
+            pthread_mutex_unlock(&s->lock);
+            seterr(err, err_len, "仍有作业在运行，请等待完成或先暂停并等待在途图块结束");
+            return -EBUSY;
+        }
+    }
+    int prev = s->paused;
+    s->paused = 1;
+    s->restoring = 1;
+    pthread_mutex_unlock(&s->lock);
+
+    char img_copy[512];
+    str_copy(img_copy, sizeof img_copy, img);
+
+    srv_emit("RESTORE_BEGIN", 0, 0, 0, -1, 0, "path=%s", path);
+
+    sched_stop();
+    worker_pool_shutdown();
+
+    pthread_mutex_lock(&s->lock);
+    q_clear();
+    memset(s->workers, 0, sizeof s->workers);
+    s->worker_count = 0;
+    pthread_mutex_unlock(&s->lock);
+
+    fs_sync();
+    fs_unmount();
+
+    char ioerr[256];
+    rc = copy_file(path, img_copy, ioerr, sizeof ioerr);
+    if (rc != 0) {
+        seterr(err, err_len, "覆盖镜像失败: %s", ioerr);
+        /* 尽力恢复：重新挂载（可能已损坏） */
+        fs_mount(img_copy);
+        pthread_mutex_lock(&s->lock);
+        s->restoring = 0;
+        s->paused = prev;
+        pthread_mutex_unlock(&s->lock);
+        return rc;
+    }
+
+    rc = fs_mount(img_copy);
+    if (rc != 0) {
+        seterr(err, err_len, "恢复后挂载失败: %s", fs_strerror(rc));
+        pthread_mutex_lock(&s->lock);
+        s->restoring = 0;
+        s->paused = prev;
+        pthread_mutex_unlock(&s->lock);
+        return rc;
+    }
+
+    srv_reset_jobs();
+    fs_mkdir_p(SRV_DIR_META);
+    fs_mkdir_p(SRV_DIR_LOGS);
+    fs_mkdir_p(SRV_DIR_JOBS);
+    auth_init_users();
+    uint32_t nid = 0;
+    if (persist_load_next_job_id(&nid) == 0 && nid > 0) s->next_job_id = nid;
+    int resumed = persist_resume_all();
+
+    /* 重新拉起 worker 与调度线程 */
+    pthread_mutex_lock(&s->lock);
+    s->worker_count = s->cfg.workers;
+    for (int i = 0; i < s->worker_count; i++) {
+        memset(&s->workers[i], 0, sizeof s->workers[i]);
+        s->workers[i].slot = i;
+        s->workers[i].state = WS_STARTING;
+        s->workers[i].started_ms = now_ms();
+    }
+    pthread_mutex_unlock(&s->lock);
+    for (int i = 0; i < s->worker_count; i++) sched_spawn_worker(i, 0);
+    sched_start();
+
+    pthread_mutex_lock(&s->lock);
+    s->restoring = 0;
+    s->paused = prev;
+    pthread_mutex_unlock(&s->lock);
+
+    srv_emit("RESTORE_DONE", 0, 0, 0, -1, 0, "恢复作业=%d", resumed);
+    return 0;
+}

@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# run_e2e.sh —— 端到端测试（构建与运行说明见 README）
+#
+# 覆盖场景
+#   T1 提交作业 -> 完成 -> 结果与串行参考逐像素一致
+#   T2 两级优先级调度：高优先级作业插队先被派发（非抢占）
+#   T3 故障恢复：运行中 kill 掉 worker，作业仍完成且结果一致
+#   T4 服务端崩溃后续跑：重启后只重算未提交的图块
+#   T5 权限校验：普通用户不能访问他人作业、不能执行管理命令
+#   T6 抢占式策略：高优先级到达时抢占低优先级图块
+#   T7 整盘备份与恢复
+#   T8 HTTP 接口冒烟（登录/状态/图像/图块/事件/越权拦截）
+#
+# 用法：bash tests/run_e2e.sh
+# 环境变量：E2E_TCP_PORT（默认 9100）、E2E_HTTP_PORT（默认 8100）
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+BIN="build/bin"
+WORK="build/e2e"
+TCP_PORT="${E2E_TCP_PORT:-9100}"
+HTTP_PORT="${E2E_HTTP_PORT:-8100}"
+IMG="$WORK/e2e_in.ppm"
+SRV_LOG="$WORK/server.log"
+SRV_OUT="$WORK/server.out"
+SRV_PID=""
+
+PASS=0
+FAIL=0
+FAILED_NAMES=()
+
+say()  { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+ok()   { PASS=$((PASS+1)); printf '   \033[32m✔ %s\033[0m\n' "$*"; }
+bad()  { FAIL=$((FAIL+1)); FAILED_NAMES+=("$*"); printf '   \033[31m✘ %s\033[0m\n' "$*"; }
+
+check() { # check <描述> <条件表达式...>
+    local desc="$1"; shift
+    if "$@"; then ok "$desc"; else bad "$desc"; fi
+}
+
+# ---------------------------------------------------------------- 工具
+
+cli() { "$BIN/client" -P "$TCP_PORT" "$@"; }
+admins() { cli -u admin -w admin123 "$@"; }
+alices() { cli -u alice -w alice123 "$@"; }
+
+start_server() { # start_server [额外参数...]
+    "$BIN/server" --image "$WORK/e2e.img" --web web \
+        --tcp "$TCP_PORT" --http "$HTTP_PORT" \
+        --workers 4 --tile 64 --size 32 \
+        --log "$SRV_LOG" "$@" > "$SRV_OUT" 2>&1 &
+    SRV_PID=$!
+    for _ in $(seq 1 60); do
+        if admins ping >/dev/null 2>&1; then return 0; fi
+        sleep 0.2
+    done
+    echo "服务端启动失败，日志：" >&2
+    tail -30 "$SRV_LOG" "$SRV_OUT" >&2 2>/dev/null || true
+    return 1
+}
+
+stop_server() { # 优雅关闭
+    if [ -n "$SRV_PID" ]; then
+        kill -TERM "$SRV_PID" 2>/dev/null || true
+        for _ in $(seq 1 40); do
+            kill -0 "$SRV_PID" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -9 "$SRV_PID" 2>/dev/null || true
+        SRV_PID=""
+    fi
+}
+
+crash_server() { # 模拟服务端异常退出（SIGKILL，不做清理）
+    if [ -n "$SRV_PID" ]; then
+        kill -9 "$SRV_PID" 2>/dev/null || true
+        wait "$SRV_PID" 2>/dev/null || true
+        SRV_PID=""
+    fi
+    sleep 0.5
+}
+
+job_state() { # job_state <id>
+    admins job "$1" 2>/dev/null | sed -n 's/.*"state": "\([a-z]*\)".*/\1/p' | head -1
+}
+
+job_field() { # job_field <id> <字段名>
+    admins job "$1" 2>/dev/null | sed -n "s/.*\"$2\": \([0-9]*\).*/\1/p" | head -1
+}
+
+wait_job() { # wait_job <id> [超时秒]
+    local id="$1" timeout="${2:-60}" i=0
+    while [ "$i" -lt $((timeout * 5)) ]; do
+        local st
+        st="$(job_state "$id")"
+        case "$st" in
+            completed) return 0 ;;
+            failed)    return 2 ;;
+        esac
+        sleep 0.2
+        i=$((i+1))
+    done
+    return 1
+}
+
+metric() { # metric <名称>  从 status 文本里取指标
+    admins status 2>/dev/null | sed -n "s/.*$1=\([0-9]*\).*/\1/p" | head -1
+}
+
+cleanup() {
+    stop_server
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------- 准备
+
+say "准备"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+"$BIN/imgtool" gen "$IMG" 400 300 7 >/dev/null || { echo "生成测试图失败" >&2; exit 1; }
+info "测试图: $IMG (400x300 RGB)"
+check "构建产物齐全" test -x "$BIN/server" -a -x "$BIN/client" -a -x "$BIN/serial_ref" -a -x "$BIN/imgtool"
+
+start_server || exit 1
+info "服务端已启动 (pid=$SRV_PID)"
+
+# ---------------------------------------------------------------- T1
+
+say "T1 提交作业并校验结果与串行参考一致"
+OUT="$(alices submit "$IMG" blur normal 2>&1)"
+JOB1="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+check "提交成功并拿到作业号" test -n "$JOB1"
+if [ -n "$JOB1" ]; then
+    wait_job "$JOB1" 60; rc=$?
+    check "作业完成" test "$rc" -eq 0
+    check "图块全部提交" test "$(job_field "$JOB1" committed)" = "$(job_field "$JOB1" total)"
+    admins download "$JOB1" result "$WORK/t1.bmp" >/dev/null 2>&1
+    "$BIN/serial_ref" "$IMG" blur "$WORK/t1_ref.ppm" >/dev/null 2>&1
+    "$BIN/imgtool" cmp "$WORK/t1.bmp" "$WORK/t1_ref.ppm" >/dev/null 2>&1
+    check "并行结果与串行参考逐像素一致" test $? -eq 0
+fi
+
+# ---------------------------------------------------------------- T2
+
+say "T2 两级优先级调度（非抢占）"
+admins admin set_delay ms=250 >/dev/null 2>&1
+OUT_N="$(admins submit "$IMG" gray normal 2>&1)"
+JOB_N="$(echo "$OUT_N" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+sleep 1
+OUT_H="$(admins submit "$IMG" sobel high 2>&1)"
+JOB_H="$(echo "$OUT_H" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+sleep 2
+Q_HIGH="$(admins status | sed -n 's/.*高优先级=\([0-9]*\).*/\1/p' | head -1)"
+BUSY_JOBS="$(admins status | awk '/^ *[0-9]+ +[0-9]+ +busy/ {print $4}' | sort -u | tr '\n' ' ')"
+info "普通作业=$JOB_N 高优先级作业=$JOB_H 队列中高优先级图块=$Q_HIGH 正在处理的作业=[$BUSY_JOBS]"
+check "高优先级作业已入队" test -n "$JOB_H"
+check "调度器优先派发高优先级图块" bash -c "[[ ' $BUSY_JOBS ' == *' $JOB_H '* ]]"
+admins admin set_delay ms=0 >/dev/null 2>&1
+wait_job "$JOB_H" 60 >/dev/null 2>&1
+wait_job "$JOB_N" 60 >/dev/null 2>&1
+check "两个作业都已完成" test "$(job_state "$JOB_H")" = "completed" -a "$(job_state "$JOB_N")" = "completed"
+
+# ---------------------------------------------------------------- T3
+
+say "T3 故障恢复：运行中终止 worker"
+admins admin set_delay ms=200 >/dev/null 2>&1
+OUT="$(admins submit "$IMG" invert normal 2>&1)"
+JOB3="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+sleep 1
+admins admin kill_worker slot=1 >/dev/null 2>&1
+admins admin kill_worker slot=2 >/dev/null 2>&1
+info "已终止 worker #1 #2"
+wait_job "$JOB3" 90; rc=$?
+check "作业在 worker 被杀后仍完成" test "$rc" -eq 0
+check "发生过重试" test "$(job_field "$JOB3" retries)" != "0"
+check "记录到 worker 死亡" test "$(metric 死亡)" != "0"
+check "补充了新进程" test "$(metric 补充)" != "0"
+admins download "$JOB3" result "$WORK/t3.bmp" >/dev/null 2>&1
+"$BIN/serial_ref" "$IMG" invert "$WORK/t3_ref.ppm" >/dev/null 2>&1
+"$BIN/imgtool" cmp "$WORK/t3.bmp" "$WORK/t3_ref.ppm" >/dev/null 2>&1
+check "恢复后的结果与串行参考一致" test $? -eq 0
+admins admin set_delay ms=0 >/dev/null 2>&1
+
+# ---------------------------------------------------------------- T4
+
+say "T4 服务端异常退出后的重启续跑"
+admins admin set_delay ms=1200 >/dev/null 2>&1
+OUT="$(admins submit "$IMG" gray normal 2>&1)"
+JOB4="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+sleep 2
+BEFORE="$(job_field "$JOB4" committed)"
+info "崩溃前已提交 $BEFORE / $(job_field "$JOB4" total) 个图块"
+crash_server
+info "已强制杀死服务端（模拟异常退出）"
+start_server || { bad "重启服务端"; }
+sleep 1
+RESUMED="$(grep -c "恢复作业 $JOB4" "$SRV_LOG" 2>/dev/null || echo 0)"
+check "重启后识别出未完成作业" test "$RESUMED" -ge 1
+admins admin set_delay ms=0 >/dev/null 2>&1
+wait_job "$JOB4" 90; rc=$?
+check "续跑后作业完成" test "$rc" -eq 0
+DISPATCHED="$(metric 派发)"
+TOTAL="$(job_field "$JOB4" total)"
+info "本次启动共派发 $DISPATCHED 个图块（总数 $TOTAL，崩溃前已提交 $BEFORE）"
+check "只重算未提交的图块（不重复计算）" test "$DISPATCHED" -eq $((TOTAL - BEFORE))
+admins download "$JOB4" result "$WORK/t4.bmp" >/dev/null 2>&1
+"$BIN/serial_ref" "$IMG" gray "$WORK/t4_ref.ppm" >/dev/null 2>&1
+"$BIN/imgtool" cmp "$WORK/t4.bmp" "$WORK/t4_ref.ppm" >/dev/null 2>&1
+check "续跑结果与串行参考一致" test $? -eq 0
+
+# ---------------------------------------------------------------- T5
+
+say "T5 权限校验"
+BOB_OUT="$(cli -u bob -w bob123 job "$JOB1" 2>&1)"
+check "普通用户不能查看他人作业" bash -c "echo '$BOB_OUT' | grep -q '无权访问'"
+ADMIN_OUT="$(alices admin pause 2>&1)"
+check "普通用户不能执行管理命令" bash -c "echo '$ADMIN_OUT' | grep -q '管理员权限'"
+BADLOGIN="$(cli -u admin -w wrongpass ping 2>&1)"
+check "错误密码被拒绝" bash -c "echo '$BADLOGIN' | grep -q '错误'"
+
+# ---------------------------------------------------------------- T6
+
+say "T6 抢占式优先级调度"
+admins admin set_policy policy=preempt >/dev/null 2>&1
+admins admin set_delay ms=800 >/dev/null 2>&1
+admins submit "$IMG" gray normal >/dev/null 2>&1
+JOB_LOW="$(admins status | sed -n 's/^\([0-9]*\) *admin .*普通 .*running.*/\1/p' | tail -1)"
+sleep 2
+admins submit "$IMG" sobel high >/dev/null 2>&1
+sleep 3
+PREEMPT="$(metric 抢占)"
+info "抢占次数=$PREEMPT"
+check "发生了抢占" test "${PREEMPT:-0}" -ge 1
+admins admin set_delay ms=0 >/dev/null 2>&1
+admins admin set_policy policy=priority >/dev/null 2>&1
+sleep 3
+
+# ---------------------------------------------------------------- T7
+
+say "T7 整盘备份与恢复"
+BACKUP="$WORK/backup.img"
+admins admin backup "path=$BACKUP" >/dev/null 2>&1
+check "备份文件已生成" test -s "$BACKUP"
+BEFORE_JOBS="$(admins status | sed -n 's/.*作业: 提交=\([0-9]*\).*/\1/p' | head -1)"
+admins admin restore "path=$BACKUP" >/dev/null 2>&1
+sleep 2
+AFTER_STATE="$(admins status 2>&1 | head -3 | tr -d '\n')"
+check "恢复后服务端仍可正常响应" bash -c "echo '$AFTER_STATE' | grep -q '并行图像处理系统'"
+
+# ---------------------------------------------------------------- T8
+
+say "T8 HTTP 接口冒烟"
+HTTP_BASE="http://127.0.0.1:$HTTP_PORT"
+TOKEN="$(curl -s -m 5 "$HTTP_BASE/api/login?user=admin&pass=admin123" | tr -d '\n' | sed -n 's/.*"token": "\([^"]*\)".*/\1/p')"
+check "HTTP 登录返回令牌" test -n "$TOKEN"
+CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HTTP_BASE/")"
+check "静态首页可访问" test "$CODE" = "200"
+CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$HTTP_BASE/api/state")"
+check "/api/state 返回 200" test "$CODE" = "200"
+CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$HTTP_BASE/api/image?job=$JOB1&which=1")"
+check "/api/image 返回结果图" test "$CODE" = "200"
+CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$HTTP_BASE/api/tile?job=$JOB1&idx=0")"
+check "/api/tile 返回图块像素" test "$CODE" = "200"
+CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HTTP_BASE/api/state")"
+check "无令牌访问被拒绝（401）" test "$CODE" = "401"
+TOKEN2="$(curl -s -m 5 "$HTTP_BASE/api/login?user=alice&pass=alice123" | tr -d '\n' | sed -n 's/.*"token": "\([^"]*\)".*/\1/p')"
+BODY="$(curl -s -m 5 -H "Authorization: Bearer $TOKEN2" "$HTTP_BASE/api/admin?cmd=pause")"
+check "HTTP 侧越权管理被拒绝" bash -c "echo '$BODY' | grep -q '管理员权限'"
+
+# ---------------------------------------------------------------- 汇总
+
+say "汇总"
+printf '   通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
+if [ "$FAIL" -gt 0 ]; then
+    printf '   失败项:\n'
+    for n in "${FAILED_NAMES[@]}"; do printf '     - %s\n' "$n"; done
+    exit 1
+fi
+printf '   \033[32m全部端到端测试通过\033[0m\n'
+exit 0

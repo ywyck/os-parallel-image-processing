@@ -38,6 +38,7 @@ typedef struct {
 } buf_t;
 
 void buf_init(buf_t *b);
+void buf_reset(buf_t *b); /* 清空内容但保留已分配容量 */
 int  buf_reserve(buf_t *b, size_t need);
 int  buf_append(buf_t *b, const void *data, size_t len);
 int  buf_append_str(buf_t *b, const char *s);

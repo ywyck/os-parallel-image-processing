@@ -417,17 +417,37 @@ static int valid_name(const char *name) {
     return 1;
 }
 
+/* 一个数据块能容纳的目录项数（4096 / 32 = 128） */
+#define DIRENTS_PER_BLK (FS_BLOCK_SIZE / FS_DIRENT_SIZE)
+
+/**
+ * 一次读入目录的一个数据块，返回读到的目录项个数（负值表示错误）。
+ * 目录扫描按块批量读取，避免"每个目录项一次块访问"带来的大量缓存查找与
+ * 重复的块映射计算——这是路径解析的热点，优化后每次 open 的块访问数下降一个量级。
+ */
+static int dir_read_block(fs_inode_t *dir, uint32_t blk, fs_dirent_t *out) {
+    ssize_t got = inode_read_data(dir, blk * FS_BLOCK_SIZE, out, FS_BLOCK_SIZE);
+    if (got < 0) return (int)got;
+    return (int)((size_t)got / FS_DIRENT_SIZE);
+}
+
 static int dir_find(fs_inode_t *dir, const char *name, uint32_t *out_ino, uint32_t *out_idx) {
     uint32_t n = dir->size / FS_DIRENT_SIZE;
-    fs_dirent_t de;
-    for (uint32_t i = 0; i < n; i++) {
-        ssize_t got = inode_read_data(dir, i * FS_DIRENT_SIZE, &de, sizeof de);
-        if (got < 0) return (int)got;
-        if ((size_t)got != sizeof de) break;
-        if (de.ino && strncmp(de.name, name, FS_NAME_MAX + 1) == 0) {
-            if (out_ino) *out_ino = de.ino;
-            if (out_idx) *out_idx = i;
-            return 0;
+    if (n == 0) return -ENOENT;
+    uint32_t nblk = (n + DIRENTS_PER_BLK - 1) / DIRENTS_PER_BLK;
+    fs_dirent_t buf[DIRENTS_PER_BLK];
+
+    for (uint32_t b = 0; b < nblk; b++) {
+        int cnt = dir_read_block(dir, b, buf);
+        if (cnt < 0) return cnt;
+        for (int k = 0; k < cnt; k++) {
+            uint32_t idx = b * DIRENTS_PER_BLK + (uint32_t)k;
+            if (idx >= n) break;
+            if (buf[k].ino && strncmp(buf[k].name, name, FS_NAME_MAX + 1) == 0) {
+                if (out_ino) *out_ino = buf[k].ino;
+                if (out_idx) *out_idx = idx;
+                return 0;
+            }
         }
     }
     return -ENOENT;
@@ -438,12 +458,23 @@ static int dir_add(fs_inode_t *dir, const char *name, uint32_t child) {
     uint32_t n = dir->size / FS_DIRENT_SIZE;
     fs_dirent_t de;
     uint32_t target = n;
-    for (uint32_t i = 0; i < n; i++) {
-        ssize_t got = inode_read_data(dir, i * FS_DIRENT_SIZE, &de, sizeof de);
-        if (got < 0) return (int)got;
-        if ((size_t)got != sizeof de) break;
-        if (de.ino == 0) { target = i; break; }
+
+    /* 按块扫描空槽，同样避免逐项访问 */
+    if (n > 0) {
+        uint32_t nblk = (n + DIRENTS_PER_BLK - 1) / DIRENTS_PER_BLK;
+        fs_dirent_t buf[DIRENTS_PER_BLK];
+        int found = 0;
+        for (uint32_t b = 0; b < nblk && !found; b++) {
+            int cnt = dir_read_block(dir, b, buf);
+            if (cnt < 0) return cnt;
+            for (int k = 0; k < cnt; k++) {
+                uint32_t idx = b * DIRENTS_PER_BLK + (uint32_t)k;
+                if (idx >= n) break;
+                if (buf[k].ino == 0) { target = idx; found = 1; break; }
+            }
+        }
     }
+
     memset(&de, 0, sizeof de);
     de.ino = child;
     str_copy(de.name, sizeof de.name, name);
@@ -932,17 +963,23 @@ int fs_readdir(const char *path, fs_dir_cb cb, void *arg) {
     if (dir.mode != FS_MODE_DIR) { UNLOCK(); return -ENOTDIR; }
 
     uint32_t n = dir.size / FS_DIRENT_SIZE;
-    fs_dirent_t de;
-    for (uint32_t i = 0; i < n; i++) {
-        ssize_t got = inode_read_data(&dir, i * FS_DIRENT_SIZE, &de, sizeof de);
-        if (got < 0) { rc = (int)got; break; }
-        if ((size_t)got != sizeof de) break;
-        if (!de.ino) continue;
-        if (str_eq(de.name, ".") || str_eq(de.name, "..")) continue;
-        fs_inode_t child;
-        if (inode_read(de.ino, &child) != 0 || child.mode == FS_MODE_FREE) continue;
-        int cbrc = cb(de.name, de.ino, child.mode, arg);
-        if (cbrc) { rc = cbrc; break; }
+    uint32_t nblk = (n + DIRENTS_PER_BLK - 1) / DIRENTS_PER_BLK;
+    fs_dirent_t buf[DIRENTS_PER_BLK];
+    int stop = 0;
+    for (uint32_t b = 0; b < nblk && !stop; b++) {
+        int cnt = dir_read_block(&dir, b, buf);
+        if (cnt < 0) { rc = cnt; break; }
+        for (int k = 0; k < cnt; k++) {
+            uint32_t idx = b * DIRENTS_PER_BLK + (uint32_t)k;
+            if (idx >= n) break;
+            fs_dirent_t *de = &buf[k];
+            if (!de->ino) continue;
+            if (str_eq(de->name, ".") || str_eq(de->name, "..")) continue;
+            fs_inode_t child;
+            if (inode_read(de->ino, &child) != 0 || child.mode == FS_MODE_FREE) continue;
+            int cbrc = cb(de->name, de->ino, child.mode, arg);
+            if (cbrc) { rc = cbrc; stop = 1; break; }
+        }
     }
     UNLOCK();
     return rc;

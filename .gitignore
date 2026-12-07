@@ -1,3 +1,16 @@
+# 构建产物
+build/
+*.o
+*.a
+*.exe
+
+# 测试与运行产物（镜像、测试图、结果图）
+*.img
+*.ppm
+*.pgm
+*.bmp
+
+# 日志与临时文件
 __pycache__/
 *.pyc
 *.pyo
@@ -7,6 +20,8 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# 原型运行产物
 demo/result.ppm
 demo/*.png
 demo/*.bmp

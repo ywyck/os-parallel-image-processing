@@ -81,6 +81,8 @@ void buf_init(buf_t *b) {
     b->cap = 0;
 }
 
+void buf_reset(buf_t *b) { b->len = 0; }
+
 int buf_reserve(buf_t *b, size_t need) {
     if (b->cap - b->len >= need) return 0;
     size_t want = b->len + need;
