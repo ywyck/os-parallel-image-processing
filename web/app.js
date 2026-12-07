@@ -52,6 +52,9 @@
     $('whoami').textContent = me.user + '（' + (me.role === 'admin' ? '管理员' : '普通用户') + '）';
     $('adminPanel').hidden = (me.role !== 'admin');
     lastSeq = 0; events = [];
+    /* 先画一次「请选择一个作业」提示，避免首屏画布空白；
+       若已有作业，renderState 里的自动选中会立刻接手。 */
+    drawCanvas();
     if (!timer) timer = setInterval(tick, POLL_MS);
     tick();
   }
@@ -151,6 +154,14 @@
     if (!html) html = '<tr><td colspan="12" class="muted">暂无作业，先在上方提交一个吧。</td></tr>';
     tb.innerHTML = html;
     $('jobCount').textContent = '（' + state.jobs.length + ' 个）';
+
+    /* 自动选中：没有选中作业、或选中的作业已不存在（例如服务端重启后被清空）时，
+       选中编号最大的作业，这样打开页面就能直接看到图块画布，而不是一片空白。 */
+    var jobExists = selJob !== null && state.jobs.some(function (j) { return j.id === selJob; });
+    if (!jobExists && state.jobs.length) {
+      var newest = state.jobs.reduce(function (a, b) { return b.id > a.id ? b : a; });
+      selectJob(newest.id);
+    }
 
     /* worker */
     var wh = '';
@@ -407,17 +418,28 @@
 
   /* ---------------- 交互：选作业 / 提交 / 管理 ---------------- */
 
-  $('jobTable').addEventListener('click', function (e) {
-    var tr = e.target.closest('tr[data-id]');
-    if (!tr) return;
-    selJob = parseInt(tr.getAttribute('data-id'), 10);
+  /* 选中一个作业：重置图块选择与底图缓存，清空历史面板，拉取详情并重绘画布。
+     供「点击作业行」和「自动选中最新作业」共用。 */
+  function selectJob(id) {
+    selJob = id;
     selTile = null;
     baseImg = null; baseImgKey = '';
     $('tileHistory').className = 'history empty';
     $('tileHistory').textContent = '点击画布中的图块查看它的每一次尝试。';
     $('tileInfo').textContent = '';
-    renderState();
+    /* 同步高亮（不整表重绘，避免打断滚动位置） */
+    var rows = $('jobTable').querySelectorAll('tbody tr[data-id]');
+    for (var i = 0; i < rows.length; i++) {
+      var rid = parseInt(rows[i].getAttribute('data-id'), 10);
+      rows[i].className = (rid === id) ? 'sel' : '';
+    }
     refreshJobDetail();
+  }
+
+  $('jobTable').addEventListener('click', function (e) {
+    var tr = e.target.closest('tr[data-id]');
+    if (!tr) return;
+    selectJob(parseInt(tr.getAttribute('data-id'), 10));
   });
 
   $('workerGrid').addEventListener('click', function (e) {
@@ -443,7 +465,7 @@
     }).then(function (r) { return r.json(); }).then(function (j) {
       if (j.error) { $('submitMsg').textContent = '提交失败：' + j.error; return; }
       $('submitMsg').textContent = '已提交，作业号 ' + j.job_id;
-      selJob = j.job_id; selTile = null; baseImg = null; baseImgKey = '';
+      selectJob(j.job_id);
       tick();
     }).catch(function (err) { $('submitMsg').textContent = '提交失败：' + err; });
   });

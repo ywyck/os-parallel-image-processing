@@ -271,6 +271,21 @@ TOKEN2="$(curl -s -m 5 "$HTTP_BASE/api/login?user=alice&pass=alice123" | tr -d '
 BODY="$(curl -s -m 5 -H "Authorization: Bearer $TOKEN2" "$HTTP_BASE/api/admin?cmd=pause")"
 check "HTTP 侧越权管理被拒绝" bash -c "echo '$BODY' | grep -q '管理员权限'"
 
+# 前端静态资源的回归防护：这两条曾因「hidden 被作者样式覆盖」和
+# 「启动时不画提示也不自动选作业」导致登录卡片残留、画布空白。
+# 注意：不要把 JS/CSS 源码塞进 bash -c 的 echo 里，源码中的引号和尖括号会破坏 shell 解析；
+# 一律先落到临时文件再用 grep。
+E2E_TMP_JS="$WORK/app.snapshot.js"
+E2E_TMP_CSS="$WORK/style.snapshot.css"
+curl -s -m 5 -o "$E2E_TMP_JS" "$HTTP_BASE/app.js"
+curl -s -m 5 -o "$E2E_TMP_CSS" "$HTTP_BASE/style.css"
+check "style.css 含有 [hidden] 覆盖规则" grep -q '\[hidden\]' "$E2E_TMP_CSS"
+check "app.js 含自动选中作业逻辑" grep -q 'selectJob' "$E2E_TMP_JS"
+check "app.js 启动时绘制画布提示" grep -q 'drawCanvas();' "$E2E_TMP_JS"
+if command -v node >/dev/null 2>&1; then
+    check "app.js 语法检查通过" node --check "$E2E_TMP_JS"
+fi
+
 # ---------------------------------------------------------------- 汇总
 
 say "汇总"

@@ -19,6 +19,10 @@
 
 * { box-sizing: border-box; }
 
+/* hidden 属性必须压过任何带 display 的作者样式（如 .login-wrap{display:grid}），
+   否则 $('loginView').hidden = true 不会生效，登录卡片会残留在已登录页面上。 */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
