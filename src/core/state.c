@@ -217,13 +217,20 @@ job_t *srv_find_job(uint32_t job_id) {
     return NULL;
 }
 
+/* Caller holds s->lock. Unknown jobs are never visible to ordinary users. */
+static int job_visible_locked(uint32_t job_id, const char *user, int role) {
+    if (role == ROLE_ADMIN) return 1;
+    job_t *j = srv_find_job(job_id);
+    return j && user && str_eq(j->owner, user);
+}
+
 int srv_job_access(uint32_t job_id, const char *user, int role) {
     server_t *s = srv();
     int rc = -ENOENT;
     pthread_mutex_lock(&s->lock);
     job_t *j = srv_find_job(job_id);
     if (j) {
-        if (role == ROLE_ADMIN || (user && str_eq(j->owner, user))) rc = 0;
+        if (job_visible_locked(job_id, user, role)) rc = 0;
         else rc = -EACCES;
     }
     pthread_mutex_unlock(&s->lock);
@@ -742,7 +749,7 @@ void srv_metrics_json(buf_t *out) {
     pthread_mutex_unlock(&s->lock);
 }
 
-void srv_state_json(buf_t *out) {
+void srv_state_json(const char *user, int role, buf_t *out) {
     server_t *s = srv();
     uint64_t now = now_ms();
     uint64_t mono = mono_ms();
@@ -769,21 +776,26 @@ void srv_state_json(buf_t *out) {
     buf_append_str(out, "  \"workers\": [");
     for (int i = 0; i < s->worker_count; i++) {
         srv_worker_t *w = &s->workers[i];
+        int visible = job_visible_locked(w->job_id, user, role);
         if (i) buf_append_str(out, ",");
         buf_printf(out,
                    "\n    {\"slot\": %d, \"pid\": %d, \"state\": \"%s\", \"job_id\": %u"
                    ", \"tile_idx\": %u, \"attempt\": %u, \"tasks_done\": %d, \"respawns\": %d"
                    ", \"started_ms\": %llu, \"busy_ms\": %llu, \"since_seen_ms\": %llu}",
-                   w->slot, w->pid, srv_worker_state_name(w->state), w->job_id, w->tile_idx,
-                   w->attempt, w->tasks_done, w->respawns, (unsigned long long)w->started_ms,
+                   w->slot, w->pid, srv_worker_state_name(w->state), visible ? w->job_id : 0,
+                   visible ? w->tile_idx : 0, visible ? w->attempt : 0, w->tasks_done, w->respawns,
+                   (unsigned long long)w->started_ms,
                    (unsigned long long)(w->state == WS_BUSY ? (now - w->dispatch_ms) : 0),
                    (unsigned long long)(w->last_seen_ms ? (mono - w->last_seen_ms) : 0));
     }
     buf_append_str(out, "\n  ],\n");
 
     buf_append_str(out, "  \"jobs\": [");
+    int first_job = 1;
     for (int i = 0; i < s->job_count; i++) {
-        if (i) buf_append_str(out, ",");
+        if (!job_visible_locked(s->jobs[i]->id, user, role)) continue;
+        if (!first_job) buf_append_str(out, ",");
+        first_job = 0;
         job_summary_json(out, s->jobs[i]);
     }
     buf_append_str(out, "\n  ],\n");
@@ -1012,9 +1024,11 @@ void srv_timeline_json(const char *user, int role, uint32_t job_id,
     pthread_mutex_unlock(&s->lock);
 }
 
-void srv_events_json(uint64_t since_seq, buf_t *out) {
+void srv_events_json(const char *user, int role, uint64_t since_seq, buf_t *out) {
     server_t *s = srv();
     buf_append_str(out, "{\n  \"events\": [");
+    /* Same lock order as emitters: job state before the event ring. */
+    pthread_mutex_lock(&s->lock);
     pthread_mutex_lock(&s->ev_lock);
     int n = s->event_count;
     int start = (s->event_head - n + s->event_cap) % s->event_cap;
@@ -1023,6 +1037,10 @@ void srv_events_json(uint64_t since_seq, buf_t *out) {
     for (int i = 0; i < n; i++) {
         event_t *ev = &s->events[(start + i) % s->event_cap];
         if (ev->seq <= since_seq) continue;
+        /* Advance over hidden events too, so polling does not rescan them.
+         * Global events may contain usernames or paths; only admins see them. */
+        if (ev->seq > last) last = ev->seq;
+        if (!job_visible_locked(ev->job_id, user, role)) continue;
         if (!first) buf_append_str(out, ",");
         first = 0;
         buf_printf(out, "\n    {\"seq\": %llu, \"ts_ms\": %llu, \"type\": ",
@@ -1033,10 +1051,10 @@ void srv_events_json(uint64_t since_seq, buf_t *out) {
                    ev->job_id, ev->tile_idx, ev->attempt, ev->slot, ev->pid);
         json_str(out, ev->detail);
         buf_append_str(out, "}");
-        if (ev->seq > last) last = ev->seq;
     }
     uint64_t total = s->event_total;
     pthread_mutex_unlock(&s->ev_lock);
+    pthread_mutex_unlock(&s->lock);
     buf_printf(out, "\n  ],\n  \"last_seq\": %llu,\n  \"total\": %llu\n}\n",
                (unsigned long long)last, (unsigned long long)total);
 }

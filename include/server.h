@@ -279,11 +279,11 @@ int       q_count_priority(int priority);
 
 /* ---------------- 查询（生成 JSON / 二进制） ---------------- */
 
-void srv_state_json(buf_t *out);
+void srv_state_json(const char *user, int role, buf_t *out);
 void srv_job_json(uint32_t job_id, buf_t *out);
 void srv_list_jobs_json(const char *owner_or_null, buf_t *out);
 void srv_tile_history_json(uint32_t job_id, uint32_t tile_idx, buf_t *out);
-void srv_events_json(uint64_t since_seq, buf_t *out);
+void srv_events_json(const char *user, int role, uint64_t since_seq, buf_t *out);
 void srv_metrics_json(buf_t *out);
 /* 按用户权限输出最近时间窗内的 attempt 快照；limit 限制响应大小。 */
 void srv_timeline_json(const char *user, int role, uint32_t job_id,

@@ -323,7 +323,7 @@ static void handle_conn(int fd) {
                     case P_REQ_STATE: {
                         buf_t b;
                         buf_init(&b);
-                        srv_state_json(&b);
+                        srv_state_json(user, role, &b);
                         send_json(fd, P_RSP_STATE, &b);
                         buf_free(&b);
                         break;
@@ -342,7 +342,7 @@ static void handle_conn(int fd) {
                         uint64_t since = (uint64_t)kv_get_int(kv, n, "since", 0);
                         buf_t b;
                         buf_init(&b);
-                        srv_events_json(since, &b);
+                        srv_events_json(user, role, since, &b);
                         send_json(fd, P_RSP_EVENTS, &b);
                         buf_free(&b);
                         break;

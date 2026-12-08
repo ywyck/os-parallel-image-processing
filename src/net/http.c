@@ -252,7 +252,7 @@ static void route(int fd, req_t *r, const uint8_t *body, size_t body_len) {
     buf_init(&b);
 
     if (str_eq(r->path, "/api/state")) {
-        srv_state_json(&b);
+        srv_state_json(user, role, &b);
         send_json(fd, 200, "OK", &b);
     } else if (str_eq(r->path, "/api/timeline")) {
         uint32_t id = (uint32_t)qget_int(r, "job", 0);
@@ -296,7 +296,7 @@ static void route(int fd, req_t *r, const uint8_t *body, size_t body_len) {
         }
     } else if (str_eq(r->path, "/api/events")) {
         uint64_t since = (uint64_t)qget_int(r, "since", 0);
-        srv_events_json(since, &b);
+        srv_events_json(user, role, since, &b);
         send_json(fd, 200, "OK", &b);
     } else if (str_eq(r->path, "/api/tile")) {
         uint32_t id = (uint32_t)qget_int(r, "job", 0);
