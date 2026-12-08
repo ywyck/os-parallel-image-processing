@@ -643,6 +643,16 @@ static void test_readdir(void) {
 /* ---------------- 14. 底层可靠性回归测试 ---------------- */
 
 #ifdef __linux__
+static int g_pwrite_fail_after = -1;
+ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    if (g_pwrite_fail_after == 0) {
+        g_pwrite_fail_after = -1;
+        errno = EIO; return -1;
+    }
+    if (g_pwrite_fail_after > 0) --g_pwrite_fail_after;
+    return syscall(SYS_pwrite64, fd, buf, count, offset);
+}
+
 static int g_fsync_fail_after = -1;
 static int g_fsync_fail_errno = EIO;
 static int g_fsync_eintr_count = 0;
@@ -933,6 +943,96 @@ static void test_commit_incomplete_read(void) {
     CHECK(fs_unmount() == 0, "卸载失败");
 }
 
+static void *n2_writer(void *arg) {
+    const char *value = arg;
+    for (int i = 0; i < 20; ++i) {
+        if (fs_write_atomic("/same", value, 4)) return (void *)1;
+        void *data = NULL; size_t len = 0;
+        int rc = fs_read_verified("/same", &data, &len);
+        int ok = !rc && len == 4 && (!memcmp(data, "AAAA", 4) || !memcmp(data, "BBBB", 4));
+        free(data);
+        if (!ok) return (void *)1;
+    }
+    return NULL;
+}
+
+static void test_n2_handles_commit(void) {
+    section("N2: concurrent commit, empty files, handles and seek");
+    char img[600]; img_path(img, sizeof img, "t_n2.img");
+    CHECK(fs_format(img, 128, 32) == 0, "format");
+    CHECK(fs_mount(img) == 0, "mount");
+    CHECK(fs_write_atomic("/same", "AAAA", 4) == 0, "initial commit");
+    pthread_t threads[2];
+    int a = pthread_create(&threads[0], NULL, n2_writer, "AAAA");
+    int b = pthread_create(&threads[1], NULL, n2_writer, "BBBB");
+    CHECK(!a && !b, "create threads");
+    void *result;
+    if (!a) { pthread_join(threads[0], &result); CHECK(!result, "writer A"); }
+    if (!b) { pthread_join(threads[1], &result); CHECK(!result, "writer B"); }
+    CHECK(fs_write_atomic("/same", NULL, 0) == 0, "empty replacement");
+    void *data = NULL; size_t len = 99;
+    CHECK(fs_read_verified("/same", &data, &len) == 0 && len == 0, "empty CRC"); free(data);
+    fs_file_t *f = fs_open("/same", FS_O_RDONLY);
+    CHECK(f != NULL, "read open");
+    if (f) {
+        CHECK(fs_write(f, "x", 1) == -1 && errno == EBADF, "readonly write");
+        CHECK(fs_seek(f, 0, 12345) == -1, "bad whence");
+        CHECK(fs_seek(f, INT64_MAX, SEEK_CUR) == -1, "seek overflow");
+        CHECK(fs_seek(f, -1, SEEK_SET) == -1, "negative seek");
+        CHECK(fs_unlink("/same") == 0, "unlink open");
+        CHECK(fs_write_file("/new", "x", 1) == 0, "reuse inode");
+        CHECK(fs_read(f, &len, 1) == -1 && errno == EBADF, "stale read");
+        CHECK(fs_close(f) == -1 && errno == EBADF, "stale close");
+    }
+    CHECK(fs_open("/new", FS_O_RDONLY | FS_O_TRUNC) == NULL, "readonly truncate");
+    CHECK(fs_open("/new", 0) == NULL, "invalid mode");
+    f = fs_open("/new", FS_O_WRONLY);
+    CHECK(f != NULL, "write open");
+    if (f) {
+        CHECK(fs_read(f, &len, 1) == -1 && errno == EBADF, "writeonly read");
+        CHECK(fs_unmount() == 0 && fs_mount(img) == 0, "remount");
+        CHECK(fs_write(f, "y", 1) == -1 && errno == EBADF, "stale mount");
+        CHECK(fs_close(f) == -1, "stale mount close");
+    }
+#ifdef __linux__
+    g_fsync_fail_after = 1;
+    CHECK(fs_write_atomic("/new", "next", 4) == -EIO, "final sync failure");
+    g_fsync_fail_after = -1;
+    data = NULL; len = 0;
+    CHECK(fs_read_verified("/new", &data, &len) == 0 && len == 4 && !memcmp(data, "next", 4), "published file retained"); free(data);
+#endif
+    CHECK(fs_write_atomic("/old", "old", 3) == 0, "old target");
+    char *huge = calloc(1, 128 * FS_BLOCK_SIZE);
+    CHECK(huge != NULL, "allocate ENOSPC input");
+    if (huge) {
+        CHECK(fs_write_atomic("/old", huge, 128 * FS_BLOCK_SIZE) == -ENOSPC, "ENOSPC propagation");
+        free(huge);
+        data = NULL; len = 0;
+        CHECK(fs_read_verified("/old", &data, &len) == 0 && len == 3 && !memcmp(data, "old", 3), "ENOSPC preserves target"); free(data);
+    }
+#ifdef __linux__
+    fs_space_t before, after;
+    CHECK(fs_statfs(&before) == 0, "space before");
+    g_pwrite_fail_after = 1; /* inode bitmap succeeds, initialization fails */
+    CHECK(fs_create("/badinode") == -EIO, "inode initialization failure");
+    g_pwrite_fail_after = -1;
+    CHECK(fs_statfs(&after) == 0 && before.free_inodes == after.free_inodes, "inode rollback");
+    f = fs_open("/blockfail", FS_O_CREAT | FS_O_WRONLY);
+    CHECK(f != NULL, "block failure open");
+    if (f) {
+        CHECK(fs_statfs(&before) == 0, "block space before");
+        g_pwrite_fail_after = 0;
+        CHECK(fs_write(f, "x", 1) <= 0 && errno == EIO, "block clear failure");
+        g_pwrite_fail_after = -1;
+        CHECK(fs_statfs(&after) == 0 && before.free_blocks == after.free_blocks, "block rollback");
+        CHECK(fs_close(f) == 0, "block failure close");
+    }
+#endif
+    char report[1024];
+    CHECK(fs_check(0, report, sizeof report) == 0, "N2 consistency");
+    CHECK(fs_unmount() == 0, "unmount");
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -941,6 +1041,7 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_n2_handles_commit();
     test_basic();
     test_large_file();
     test_seek();
