@@ -88,6 +88,38 @@ typedef struct {
     uint32_t free_inodes;
 } fs_space_t;
 
+/* Read-only in-memory observation. Each call is independently consistent under
+ * G.lock, not a disk consistency check or an application transaction snapshot.
+ * All APIs return 0 on success, -EINVAL for bad arguments or unmounted state;
+ * output buffers are unchanged on failure. No internal pointers are returned. */
+typedef struct {
+    uint32_t start_block, block_count;
+} fs_layout_region_t;
+
+typedef struct {
+    uint64_t mount_generation;
+    uint32_t magic, version, block_size, total_blocks;
+    uint32_t inode_size, inode_count, root_ino, free_blocks, free_inodes;
+    fs_layout_region_t superblock, inode_bitmap, block_bitmap, inode_table, data;
+} fs_layout_snapshot_t;
+
+#define FS_INSPECT_MAX_ITEMS 4096u
+typedef struct {
+    uint64_t mount_generation;
+    uint32_t start, count, allocated_count, free_count;
+} fs_range_snapshot_t;
+
+int fs_inspect_layout(fs_layout_snapshot_t *out);
+/* states[i] is 0 (free) or 1 (allocated) at absolute number start+i.
+ * count must be 1..4096; capacity is bytes and must be >= count.
+ * Reserved blocks/inode slots retain their real bitmap states. No ownership
+ * is inferred. Invalid/overflowing ranges are rejected without truncation.
+ * states and out must be valid, non-overlapping caller-owned buffers. */
+int fs_inspect_block_range(uint32_t start, uint32_t count, uint8_t *states,
+                           size_t capacity, fs_range_snapshot_t *out);
+int fs_inspect_inode_range(uint32_t start, uint32_t count, uint8_t *states,
+                           size_t capacity, fs_range_snapshot_t *out);
+
 int fs_stat(const char *path, fs_stat_t *st);
 int fs_statfs(fs_space_t *sp);
 int fs_exists(const char *path);

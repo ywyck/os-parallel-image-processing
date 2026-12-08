@@ -89,6 +89,15 @@ static bc_entry_t *bc_lookup(uint32_t blk) {
     return NULL;
 }
 
+/* Internal observation only: no custom-cache mutation or accounting.
+ * A miss still incurs backend I/O and may affect the host page cache. */
+int bc_inspect_read(uint32_t blk, void *buf) {
+    if (!buf) return -EINVAL;
+    bc_entry_t *e = bc_lookup(blk);
+    if (e) { memcpy(buf, e->data, FS_BLOCK_SIZE); return 0; }
+    return raw_pread(blk, buf);
+}
+
 static void bc_unlink_lru(bc_entry_t *e) {
     if (e->prev) e->prev->next = e->next; else C.head = e->next;
     if (e->next) e->next->prev = e->prev; else C.tail = e->prev;

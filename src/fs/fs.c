@@ -1101,6 +1101,56 @@ const char *fs_image_path(void) { return G.mounted ? G.image : NULL; }
 
 /* ---------------- 元数据查询 ---------------- */
 
+int fs_inspect_layout(fs_layout_snapshot_t *out) {
+    if (!out) return -EINVAL;
+    LOCK();
+    if (!G.mounted) { UNLOCK(); return -EINVAL; }
+    fs_layout_snapshot_t snapshot = {
+        .mount_generation = G.mount_gen,
+        .magic = G.sb.magic, .version = G.sb.version,
+        .block_size = G.sb.block_size, .total_blocks = G.sb.total_blocks,
+        .inode_size = FS_INODE_SIZE, .inode_count = G.sb.inode_count,
+        .root_ino = G.sb.root_ino, .free_blocks = G.sb.free_blocks,
+        .free_inodes = G.sb.free_inodes,
+        .superblock = {0, 1},
+        .inode_bitmap = {G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks},
+        .block_bitmap = {G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks},
+        .inode_table = {G.sb.inode_table_blk, G.sb.inode_table_blocks},
+        .data = {G.sb.data_blk, G.sb.total_blocks - G.sb.data_blk}
+    };
+    *out = snapshot;
+    UNLOCK(); return 0;
+}
+
+static int inspect_range(uint32_t start, uint32_t count, uint8_t *states,
+                         size_t capacity, fs_range_snapshot_t *out, int inodes) {
+    if (!states || !out || !count || count > FS_INSPECT_MAX_ITEMS || capacity < count)
+        return -EINVAL;
+    LOCK();
+    if (!G.mounted) { UNLOCK(); return -EINVAL; }
+    uint32_t total = inodes ? G.sb.inode_count : G.sb.total_blocks;
+    if (start >= total || count > total - start) { UNLOCK(); return -EINVAL; }
+    const uint8_t *map = inodes ? G.ibmap : G.bmap;
+    fs_range_snapshot_t snapshot = { .mount_generation = G.mount_gen, .start = start, .count = count };
+    for (uint32_t i = 0; i < count; ++i) {
+        states[i] = (uint8_t)bm_test(map, start + i);
+        snapshot.allocated_count += states[i];
+    }
+    snapshot.free_count = count - snapshot.allocated_count;
+    *out = snapshot;
+    UNLOCK(); return 0;
+}
+
+int fs_inspect_block_range(uint32_t start, uint32_t count, uint8_t *states,
+                           size_t capacity, fs_range_snapshot_t *out) {
+    return inspect_range(start, count, states, capacity, out, 0);
+}
+
+int fs_inspect_inode_range(uint32_t start, uint32_t count, uint8_t *states,
+                           size_t capacity, fs_range_snapshot_t *out) {
+    return inspect_range(start, count, states, capacity, out, 1);
+}
+
 int fs_stat(const char *path, fs_stat_t *st) {
     if (!G.mounted) return -EINVAL;
     if (!path || !st) return -EINVAL;

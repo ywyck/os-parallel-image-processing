@@ -66,6 +66,9 @@ enum { BC_OTHER, BC_METADATA, BC_DATA };
 int bc_read_kind(uint32_t blk, void *buf, unsigned kind);
 /* Read-only internal diagnostic; returns total cached entries, copies MRU first. */
 size_t bc_order(uint32_t *blocks, size_t capacity);
+/* Internal observation only; caller holds G.lock. No cache/statistics changes.
+ * A miss performs backend IO; this is not a public raw-block API. */
+int bc_inspect_read(uint32_t blk, void *buf);
 int  bc_read(uint32_t blk, void *buf);
 int  bc_write(uint32_t blk, const void *buf);
 void bc_invalidate(uint32_t blk);
