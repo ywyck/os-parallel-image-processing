@@ -129,7 +129,13 @@ tbody tr.sel { background: var(--accent-soft); }
   border: 1px solid var(--line); border-radius: 8px; background: #fafbfc;
   display: grid; place-items: center; padding: 6px; min-height: 260px;
 }
-#tileCanvas { max-width: 100%; height: auto; cursor: crosshair; image-rendering: pixelated; }
+.canvaspair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.canvaspair .canvaswrap { min-height: 180px; }
+#tileCanvas, #inputCanvas { max-width: 100%; height: auto; cursor: crosshair; image-rendering: pixelated; }
+.tile-crops { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; color: var(--muted); }
+.tile-crops canvas { display: block; width: 100%; height: auto; margin-top: 6px; image-rendering: pixelated; background: #eef1f4; }
+#tilePreview { margin-bottom: 16px; }
+@media (max-width: 600px) { .canvaspair { grid-template-columns: 1fr; } }
 
 /* ---------- 历史 ---------- */
 .history { font-size: 13px; max-height: 420px; overflow-y: auto; }

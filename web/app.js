@@ -2,7 +2,7 @@
  *
  * 依赖：服务端 HTTP JSON API（见 src/net/http.c）。
  * 轮询策略：每 500ms 拉一次 /api/state；事件用 /api/events?since= 增量拉取。
- * 画布：把输入图或结果图按比例缩放绘制，再叠加每个图块的状态色块。
+ * 画布：左右对照输入与已提交的真实图块像素，点击任一画布查看局部对比及历史。
  */
 (function () {
   'use strict';
@@ -20,6 +20,20 @@
   var baseImgKey = '';    // "job:which"
   var tileRects = [];
   var timer = null;
+  var viewRevision = 0, detailRequest = 0, historyRequest = 0;
+  var imageLoading = false, imageError = false;
+  var drawPending = false;
+  var tileLoader = TileView.createTileLoader(api, function (tile, pixels) {
+    var cv = document.createElement('canvas');
+    cv.width = pixels.width; cv.height = pixels.height;
+    cv.getContext('2d').putImageData(new ImageData(pixels.rgba, pixels.width, pixels.height), 0, 0);
+    pixels.canvas = cv;
+    pixels.rgba = null;
+    if (!drawPending) {
+      drawPending = true;
+      requestAnimationFrame(function () { drawPending = false; drawCanvas(); });
+    }
+  });
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -27,14 +41,16 @@
 
   function api(path, opts) {
     opts = opts || {};
+    var session = token;
     var headers = opts.headers || {};
     if (token) headers['Authorization'] = 'Bearer ' + token;
     return fetch(path, {
       method: opts.method || 'GET',
       headers: headers,
-      body: opts.body
+      body: opts.body,
+      signal: opts.signal
     }).then(function (r) {
-      if (r.status === 401) { logout(); throw new Error('未登录或令牌失效'); }
+      if (r.status === 401) { if (session === token) logout(); throw new Error('未登录或令牌失效'); }
       return r;
     });
   }
@@ -60,6 +76,8 @@
   }
 
   function logout() {
+    resetCanvasView();
+    state = null; events = []; lastSeq = 0; selJob = null; selTile = null; selJobDetail = null;
     token = '';
     me = { user: '', role: '' };
     localStorage.removeItem('oslab_token');
@@ -96,12 +114,22 @@
   /* ---------------- 轮询 ---------------- */
 
   function tick() {
+    var session = token;
     apiJSON('/api/state').then(function (s) {
+      if (session !== token) return;
+      if (state && state.start_ms !== s.start_ms) {
+        resetCanvasView(); selJobDetail = null; selTile = null;
+        lastSeq = 0; events = [];
+      }
       state = s;
       renderState();
       return apiJSON('/api/events?since=' + lastSeq);
     }).then(function (e) {
+      if (session !== token) return;
       if (e && e.events && e.events.length) {
+        if (e.events.some(function (event) { return event.type === 'RESTORE_DONE'; }) && selJob !== null) {
+          selectJob(selJob);
+        }
         events = events.concat(e.events);
         if (events.length > 400) events = events.slice(events.length - 400);
         lastSeq = e.last_seq || lastSeq;
@@ -161,6 +189,8 @@
     if (!jobExists && state.jobs.length) {
       var newest = state.jobs.reduce(function (a, b) { return b.id > a.id ? b : a; });
       selectJob(newest.id);
+    } else if (!jobExists && selJob !== null) {
+      resetCanvasView(); selJob = null; selTile = null; selJobDetail = null; drawCanvas();
     }
 
     /* worker */
@@ -269,132 +299,149 @@
 
   /* ---------------- 作业详情与画布 ---------------- */
 
+  function resetCanvasView() {
+    viewRevision++;
+    tileLoader.reset();
+    if (baseImg) baseImg.onload = baseImg.onerror = null;
+    baseImg = null; baseImgKey = ''; imageLoading = false; imageError = false;
+    tileRects = [];
+  }
+
   function refreshJobDetail() {
-    apiJSON('/api/job?id=' + selJob).then(function (d) {
-      if (d.error) { selJob = null; selJobDetail = null; return; }
+    var id = selJob, revision = viewRevision, request = ++detailRequest;
+    return apiJSON('/api/job?id=' + id).then(function (d) {
+      if (revision !== viewRevision || id !== selJob || request !== detailRequest) return;
+      if (d.error) { selJobDetail = null; drawCanvas(); return; }
       selJobDetail = d;
+      tileLoader.update(id, d.tiles);
       drawCanvas();
+      if (selTile !== null) loadTileHistory();
     }).catch(function () {});
   }
 
-  function currentWhich() {
-    var r = document.querySelector('input[name=imgWhich]:checked');
-    return r ? parseInt(r.value, 10) : 0;
-  }
-
-  function loadBaseImage(jobId, which, cb) {
-    var key = jobId + ':' + which;
-    if (baseImg && baseImgKey === key) { cb(baseImg); return; }
-    var img = new Image();
+  function loadInputImage() {
+    if (!selJobDetail || imageLoading || baseImgKey === String(selJob)) return;
+    var id = selJob, revision = viewRevision, img = new Image();
+    imageLoading = true;
     img.onload = function () {
-      baseImg = img;
-      baseImgKey = key;
-      cb(img);
+      if (revision !== viewRevision || id !== selJob) return;
+      baseImg = img; baseImgKey = String(id); imageLoading = false; imageError = false;
+      drawCanvas();
     };
-    img.onerror = function () { cb(null); };
-    img.src = '/api/image?job=' + jobId + '&which=' + which + '&token=' + encodeURIComponent(token);
+    img.onerror = function () {
+      if (revision !== viewRevision) return;
+      imageLoading = false; imageError = true;
+    };
+    img.src = '/api/image?job=' + id + '&which=0&token=' + encodeURIComponent(token);
   }
 
-  var STATE_COLOR = {
-    queued: 'rgba(201,206,214,0.55)',
-    running: 'rgba(240,162,2,0.60)',
-    committing: 'rgba(47,111,237,0.55)',
-    done: 'rgba(26,127,75,0.28)'
-  };
+  function emptyCanvas(cv, text) {
+    var ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = '#6b7480'; ctx.font = '14px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(text, cv.width / 2, cv.height / 2);
+  }
+
+  function checker(ctx, width, height) {
+    for (var y = 0; y < height; y += 16) for (var x = 0; x < width; x += 16) {
+      ctx.fillStyle = ((x / 16 + y / 16) % 2) ? '#e5e9ee' : '#f7f9fb';
+      ctx.fillRect(x, y, 16, 16);
+    }
+  }
 
   function drawCanvas() {
-    var cv = $('tileCanvas');
-    var ctx = cv.getContext('2d');
-    var d = selJobDetail;
+    var input = $('inputCanvas'), result = $('tileCanvas'), d = selJobDetail;
     if (!d || !d.job) {
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      ctx.fillStyle = '#9aa3ad';
-      ctx.font = '14px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('请在作业列表中选择一个作业', cv.width / 2, cv.height / 2);
-      $('canvasInfo').textContent = '请选择一个作业';
-      return;
+      emptyCanvas(input, '请选择一个作业'); emptyCanvas(result, '请选择一个作业');
+      $('canvasInfo').textContent = '请选择一个作业'; $('pixelProgress').textContent = '';
+      $('tilePreview').hidden = true; tileRects = []; return;
     }
-    var j = d.job;
-    var which = currentWhich();
-    $('canvasInfo').textContent = '作业 ' + j.id + ' · ' + j.op + ' · ' + j.w + '×' + j.h +
-      ' · ' + j.grid_x + '×' + j.grid_y + ' = ' + j.total + ' 块 · 已提交 ' + j.committed + '/' + j.total;
-
-    if (which === 1 && j.state !== 'completed') {
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      ctx.fillStyle = '#9aa3ad';
-      ctx.font = '14px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('结果图尚未生成（作业状态：' + j.state + '）', cv.width / 2, cv.height / 2);
-      tileRects = [];
-      return;
-    }
-
-    loadBaseImage(j.id, which, function (img) {
-      var maxW = 720, maxH = 460;
-      var scale = 1;
-      if (img) scale = Math.min(maxW / img.width, maxH / img.height, 1.5);
-      var W = Math.max(1, Math.round((img ? img.width : j.w) * scale));
-      var H = Math.max(1, Math.round((img ? img.height : j.h) * scale));
-      cv.width = W; cv.height = H;
-      ctx.clearRect(0, 0, W, H);
-      if (img) ctx.drawImage(img, 0, 0, W, H);
-      else { ctx.fillStyle = '#eef1f4'; ctx.fillRect(0, 0, W, H); }
-
-      var sx = W / j.w, sy = H / j.h;
-      tileRects = [];
-      var showGrid = $('showGrid').checked;
-      ctx.lineWidth = 1;
-      ctx.font = '10px sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      d.tiles.forEach(function (t) {
-        var x = t.x * sx, y = t.y * sy, w = t.w * sx, h = t.h * sy;
-        tileRects.push({ idx: t.idx, x: x, y: y, w: w, h: h });
-        if (showGrid) {
-          ctx.fillStyle = STATE_COLOR[t.state] || 'rgba(0,0,0,0.1)';
-          ctx.fillRect(x, y, w, h);
-          ctx.strokeStyle = 'rgba(20,30,45,0.35)';
-          ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-          if (w > 26 && h > 14) {
-            ctx.fillStyle = 'rgba(20,30,45,0.75)';
-            ctx.fillText(String(t.idx), x + 3, y + 2);
+    var j = d.job, scale = Math.min(720 / j.w, 460 / j.h, 1.5);
+    var W = Math.max(1, Math.round(j.w * scale)), H = Math.max(1, Math.round(j.h * scale));
+    input.width = result.width = W; input.height = result.height = H;
+    var ictx = input.getContext('2d'), ctx = result.getContext('2d');
+    checker(ictx, W, H); checker(ctx, W, H);
+    if (baseImg && baseImgKey === String(j.id)) ictx.drawImage(baseImg, 0, 0, W, H);
+    loadInputImage();
+    var sx = W / j.w, sy = H / j.h, loaded = 0;
+    tileRects = [];
+    d.tiles.forEach(function (t) {
+      var x = t.x * sx, y = t.y * sy;
+      // 按两端取整，使缩放后的相邻图块没有舍入缝隙。
+      var left = Math.round(x), top = Math.round(y);
+      var w = Math.round((t.x + t.w) * sx) - left, h = Math.round((t.y + t.h) * sy) - top;
+      var pixels = tileLoader.get(t);
+      tileRects.push({ idx: t.idx, x: left, y: top, w: w, h: h });
+      if (t.committed && t.state === 'done' && pixels && pixels.canvas) {
+        ctx.drawImage(pixels.canvas, left, top, w, h); loaded++;
+      }
+      [ictx, ctx].forEach(function (c) {
+        if ($('showGrid').checked) {
+          c.strokeStyle = t.state === 'running' ? '#b25e02' :
+                          t.state === 'committing' ? '#2f6fed' : 'rgba(31,35,40,.35)';
+          c.lineWidth = t.state === 'running' || t.state === 'committing' ? 2 : 1;
+          c.setLineDash(t.state === 'running' ? [5, 3] : []);
+          c.strokeRect(left + .5, top + .5, Math.max(0, w - 1), Math.max(0, h - 1));
+          c.setLineDash([]);
+          if (w > 26 && h > 18) {
+            c.fillStyle = 'rgba(255,255,255,.85)'; c.fillRect(left + 2, top + 2, 25, 15);
+            c.fillStyle = '#1f2328'; c.font = '10px sans-serif';
+            c.textAlign = 'left'; c.textBaseline = 'top'; c.fillText(String(t.idx), left + 4, top + 3);
           }
         }
         if (selTile === t.idx) {
-          ctx.strokeStyle = '#2f6fed';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
-          ctx.lineWidth = 1;
+          c.strokeStyle = '#2f6fed'; c.lineWidth = 3;
+          c.strokeRect(left + 1.5, top + 1.5, Math.max(0, w - 3), Math.max(0, h - 3));
         }
       });
     });
+    $('canvasInfo').textContent = '作业 ' + j.id + ' · ' + j.op + ' · ' + j.w + '×' + j.h +
+      ' · 已提交 ' + j.committed + '/' + j.total;
+    $('pixelProgress').textContent = '已显示 ' + loaded + '/' + j.total + ' 块';
+    $('canvasStatus').textContent = (imageError ? '输入图读取失败，正在重试。' : '') +
+      (loaded < j.committed ? '正在读取已提交图块；读取失败会自动重试。' :
+       '结果来自服务端已提交图块；棋盘格表示尚无结果像素。');
+    renderTilePreview();
   }
 
-  $('tileCanvas').addEventListener('click', function (e) {
-    var cv = $('tileCanvas');
-    var r = cv.getBoundingClientRect();
-    var px = (e.clientX - r.left) * (cv.width / r.width);
-    var py = (e.clientY - r.top) * (cv.height / r.height);
-    for (var i = 0; i < tileRects.length; i++) {
-      var t = tileRects[i];
-      if (px >= t.x && px < t.x + t.w && py >= t.y && py < t.y + t.h) {
-        selTile = t.idx;
-        drawCanvas();
-        loadTileHistory();
-        return;
-      }
+  function renderTilePreview() {
+    var t = selJobDetail && selJobDetail.tiles.find(function (tile) { return tile.idx === selTile; });
+    $('tilePreview').hidden = !t;
+    if (!t) return;
+    var before = $('tileBefore'), after = $('tileAfter');
+    var scale = Math.min(240 / t.w, 160 / t.h, 2);
+    before.width = after.width = Math.max(1, Math.round(t.w * scale));
+    before.height = after.height = Math.max(1, Math.round(t.h * scale));
+    checker(before.getContext('2d'), before.width, before.height);
+    checker(after.getContext('2d'), after.width, after.height);
+    if (baseImg && baseImgKey === String(selJob)) {
+      before.getContext('2d').drawImage(baseImg, t.x, t.y, t.w, t.h, 0, 0, before.width, before.height);
     }
-  });
+    var pixels = tileLoader.get(t);
+    if (t.state === 'done' && t.committed && pixels && pixels.canvas) {
+      after.getContext('2d').drawImage(pixels.canvas, 0, 0, after.width, after.height);
+      $('tilePixelStatus').textContent = '已提交 · ' + t.w + '×' + t.h + ' · 第 ' + t.attempt + ' 次尝试';
+    } else $('tilePixelStatus').textContent = t.committed ? '已提交，正在读取结果像素…' : '尚未提交，结果区域留空';
+  }
 
-  document.querySelectorAll('input[name=imgWhich]').forEach(function (r) {
-    r.addEventListener('change', function () { baseImg = null; baseImgKey = ''; drawCanvas(); });
+  ['inputCanvas', 'tileCanvas'].forEach(function (id) {
+    $(id).addEventListener('click', function (e) {
+      var cv = $(id), r = cv.getBoundingClientRect();
+      var px = (e.clientX - r.left) * cv.width / r.width;
+      var py = (e.clientY - r.top) * cv.height / r.height;
+      var t = tileRects.find(function (tile) {
+        return px >= tile.x && px < tile.x + tile.w && py >= tile.y && py < tile.y + tile.h;
+      });
+      if (t) { selTile = t.idx; drawCanvas(); loadTileHistory(); }
+    });
   });
   $('showGrid').addEventListener('change', drawCanvas);
 
   function loadTileHistory() {
     if (selJob === null || selTile === null) return;
-    apiJSON('/api/history?job=' + selJob + '&tile=' + selTile).then(function (h) {
+    var id = selJob, tile = selTile, revision = viewRevision, request = ++historyRequest;
+    apiJSON('/api/history?job=' + id + '&tile=' + tile).then(function (h) {
+      if (revision !== viewRevision || id !== selJob || tile !== selTile || request !== historyRequest) return;
       if (h.error) { $('tileHistory').innerHTML = '<div class="muted">未找到该图块</div>'; return; }
       $('tileInfo').textContent = '作业 ' + h.job_id + ' · 图块 ' + h.tile_idx +
         ' · (' + h.x + ',' + h.y + ') ' + h.w + '×' + h.h + ' · ' + h.state +
@@ -421,9 +468,10 @@
   /* 选中一个作业：重置图块选择与底图缓存，清空历史面板，拉取详情并重绘画布。
      供「点击作业行」和「自动选中最新作业」共用。 */
   function selectJob(id) {
+    resetCanvasView();
     selJob = id;
-    selTile = null;
-    baseImg = null; baseImgKey = '';
+    selTile = null; selJobDetail = null;
+    drawCanvas();
     $('tileHistory').className = 'history empty';
     $('tileHistory').textContent = '点击画布中的图块查看它的每一次尝试。';
     $('tileInfo').textContent = '';
@@ -473,6 +521,7 @@
   function adminCall(query, okMsg) {
     $('adminMsg').textContent = '执行中…';
     api('/api/admin?cmd=' + query).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j.error && query.indexOf('restore&') === 0 && selJob !== null) selectJob(selJob);
       $('adminMsg').textContent = j.error ? ('失败：' + j.error) : (okMsg || j.msg || '完成');
       tick();
     }).catch(function (err) { $('adminMsg').textContent = '失败：' + err; });

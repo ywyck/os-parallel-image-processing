@@ -113,8 +113,6 @@
         <span class="muted" id="canvasInfo">请选择一个作业</span>
       </h2>
       <div class="canvasbar">
-        <label><input type="radio" name="imgWhich" value="0" checked> 显示输入图</label>
-        <label><input type="radio" name="imgWhich" value="1"> 显示结果图</label>
         <label><input type="checkbox" id="showGrid" checked> 图块网格</label>
         <span class="legend">
           <i class="sw queued"></i>排队
@@ -123,13 +121,23 @@
           <i class="sw done"></i>已完成
         </span>
       </div>
-      <div class="canvaswrap">
-        <canvas id="tileCanvas" width="720" height="480"></canvas>
+      <div class="canvaspair">
+        <div><h3 class="sub">原始图像</h3><div class="canvaswrap">
+          <canvas id="inputCanvas" width="720" height="480" aria-label="原始图像，点击图块查看详情"></canvas>
+        </div></div>
+        <div><h3 class="sub">实时结果 <span id="pixelProgress" class="muted"></span></h3><div class="canvaswrap">
+          <canvas id="tileCanvas" width="720" height="480" aria-label="已提交图块的真实处理结果，未完成区域为棋盘格"></canvas>
+        </div></div>
       </div>
+      <p id="canvasStatus" class="hint" role="status">结果随图块提交逐块显示；棋盘格表示尚无结果像素。</p>
     </div>
 
     <div class="card grow1">
       <h2>图块执行历史 <span class="muted" id="tileInfo"></span></h2>
+      <div id="tilePreview" hidden>
+        <div class="tile-crops"><div>输入<canvas id="tileBefore" width="160" height="120" aria-label="选中图块的输入像素"></canvas></div><div>结果<canvas id="tileAfter" width="160" height="120" aria-label="选中图块的已提交结果像素"></canvas></div></div>
+        <p id="tilePixelStatus" class="hint"></p>
+      </div>
       <div id="tileHistory" class="history empty">点击画布中的图块查看它的每一次尝试。</div>
     </div>
   </section>
@@ -164,6 +172,7 @@
 
 </main>
 
+<script src="tile-view.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
