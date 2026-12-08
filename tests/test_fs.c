@@ -643,6 +643,15 @@ static void test_readdir(void) {
 /* ---------------- 14. 底层可靠性回归测试 ---------------- */
 
 #ifdef __linux__
+static int g_pread_fail_after = -1;
+ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+    if (g_pread_fail_after == 0) {
+        g_pread_fail_after = -1;
+        errno = EIO; return -1;
+    }
+    if (g_pread_fail_after > 0) --g_pread_fail_after;
+    return syscall(SYS_pread64, fd, buf, count, offset);
+}
 static int g_pwrite_fail_after = -1;
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
     if (g_pwrite_fail_after == 0) {
@@ -653,6 +662,7 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
     return syscall(SYS_pwrite64, fd, buf, count, offset);
 }
 
+static int g_cleanup_write_failure = 0;
 static int g_fsync_fail_after = -1;
 static int g_fsync_fail_errno = EIO;
 static int g_fsync_eintr_count = 0;
@@ -664,6 +674,7 @@ int fsync(int fd) {
         return -1;
     }
     if (g_fsync_fail_after == 0) {
+        if (g_cleanup_write_failure) { g_pwrite_fail_after = 1; g_cleanup_write_failure = 0; }
         errno = g_fsync_fail_errno;
         return -1;
     }
@@ -1033,6 +1044,105 @@ static void test_n2_handles_commit(void) {
     CHECK(fs_unmount() == 0, "unmount");
 }
 
+static void test_hotfix_boundaries(void) {
+    char img[600]; img_path(img, sizeof img, "t_hotfix.img");
+    CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "hotfix mount");
+    fs_file_t *f = fs_open("/range", FS_O_CREAT | FS_O_WRONLY);
+    CHECK(f != NULL, "range open");
+    if (f) {
+        fs_space_t before, after;
+        CHECK(fs_statfs(&before) == 0, "range space");
+        CHECK(fs_seek(f, UINT32_MAX, SEEK_SET) == 0, "last offset");
+        CHECK(fs_write(f, "x", 1) == -1 && errno == EFBIG, "size limit");
+        CHECK(fs_seek(f, 1, SEEK_SET) == 0, "range seek");
+        CHECK(fs_write(f, "x", SIZE_MAX) == -1 && errno == EFBIG, "length overflow");
+        CHECK(fs_statfs(&after) == 0 && after.free_blocks == before.free_blocks, "no range allocation");
+        CHECK(fs_close(f) == 0, "range close");
+    }
+    char component[30] = "/";
+    memset(component + 1, 'a', 28); component[29] = 0;
+    CHECK(fs_mkdir_p(component) == -ENAMETOOLONG, "long component");
+    component[28] = 0;
+    CHECK(fs_write_atomic(component, "ok", 2) == 0, "legal name boundary");
+    component[28] = 'a';
+    CHECK(fs_write_atomic(component, "bad", 3) == -ENAMETOOLONG, "no truncated overwrite");
+    component[28] = 0;
+    void *data = NULL; size_t len = 0;
+    CHECK(fs_read_verified(component, &data, &len) == 0 && len == 2 && !memcmp(data, "ok", 2), "boundary preserved"); free(data);
+    char path[600]; memset(path, '/', sizeof path - 2); path[598] = 'x'; path[599] = 0;
+    CHECK(fs_mkdir_p(path) == -ENAMETOOLONG, "path capacity");
+    CHECK(fs_write_atomic(path, "x", 1) == -ENAMETOOLONG, "temporary path capacity");
+    CHECK(fs_unmount() == 0, "boundary unmount");
+}
+
+static void test_hotfix_io(void) {
+#ifdef __linux__
+    /* Single failures before new data references exist must restore allocation counts. */
+    const uint32_t offsets[] = { FS_DIRECT, FS_DIRECT + FS_INDIRECT_PTRS,
+                               FS_DIRECT + FS_INDIRECT_PTRS };
+    const int failures[] = {2, 2, 5};
+    for (int i = 0; i < 3; ++i) {
+        char img[600]; img_path(img, sizeof img, "t_hotfix_io.img");
+        CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "IO mount");
+        fs_file_t *f = fs_open("/index", FS_O_CREAT | FS_O_WRONLY);
+        CHECK(f != NULL, "index open");
+        if (f) {
+            fs_space_t before, after;
+            CHECK(fs_statfs(&before) == 0, "index space before");
+            CHECK(fs_seek(f, (int64_t)offsets[i] * FS_BLOCK_SIZE, SEEK_SET) == 0, "index seek");
+            g_pwrite_fail_after = failures[i];
+            CHECK(fs_write(f, "x", 1) <= 0 && errno == EIO, "index allocation failure");
+            g_pwrite_fail_after = -1;
+            CHECK(fs_statfs(&after) == 0 && before.free_blocks == after.free_blocks && before.free_inodes == after.free_inodes, "index rollback counts");
+            CHECK(fs_close(f) == 0, "index close");
+        }
+        char report[1024];
+        CHECK(fs_check(0, report, sizeof report) == 0, "index consistency");
+        CHECK(fs_write_file("/reclaim", "x", 1) == 0, "reclaim setup");
+        g_pwrite_fail_after = 0;
+        f = fs_open("/reclaim", FS_O_WRONLY | FS_O_TRUNC);
+        CHECK(f == NULL && errno == EIO, "detach failure propagated");
+        g_pwrite_fail_after = -1;
+        if (f) fs_close(f);
+        void *data = NULL; size_t len = 0;
+        CHECK(fs_read_file("/reclaim", &data, &len) == 0 && len == 1, "detach failure keeps data"); free(data);
+        CHECK(fs_unmount() == 0, "IO unmount");
+    }
+    for (int fault = 0; fault < 2; ++fault) {
+        char img[600]; img_path(img, sizeof img, "t_index_io.img");
+        CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "index IO mount");
+        fs_file_t *f = fs_open("/index", FS_O_CREAT | FS_O_WRONLY);
+        CHECK(f != NULL, "index IO open");
+        if (f) {
+            CHECK(fs_cache_configure(0) == 0, "disable cache for index read");
+            CHECK(fs_seek(f, (int64_t)FS_DIRECT * FS_BLOCK_SIZE, SEEK_SET) == 0, "index IO seek");
+            fs_space_t before, after;
+            CHECK(fs_statfs(&before) == 0, "index IO before");
+            if (!fault) g_pread_fail_after = 1; /* inode read, then new index read */
+            else g_pwrite_fail_after = 4; /* index publication */
+            CHECK(fs_write(f, "x", 1) <= 0 && errno == EIO, "index IO error propagated");
+            g_pread_fail_after = g_pwrite_fail_after = -1;
+            CHECK(fs_statfs(&after) == 0 && after.free_inodes == before.free_inodes, "index IO inode count");
+            if (!fault) CHECK(after.free_blocks == before.free_blocks, "index read rollback");
+            else CHECK(after.free_blocks <= before.free_blocks, "uncertain reference retained");
+            CHECK(fs_close(f) == 0, "index IO close");
+        }
+        CHECK(fs_unmount() == 0, "index IO unmount");
+    }
+    char img[600]; img_path(img, sizeof img, "t_cleanup_io.img");
+    CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "cleanup mount");
+    CHECK(fs_write_atomic("/old", "old", 3) == 0, "cleanup old target");
+    g_fsync_fail_after = 0;
+    g_cleanup_write_failure = 1;
+    CHECK(fs_write_atomic("/old", "new", 3) == -EIO, "original commit error");
+    g_fsync_fail_after = g_pwrite_fail_after = -1;
+    g_cleanup_write_failure = 0;
+    void *data = NULL; size_t len = 0;
+    CHECK(fs_read_verified("/old", &data, &len) == 0 && len == 3 && !memcmp(data, "old", 3), "cleanup keeps old target"); free(data);
+    CHECK(fs_unmount() == 0, "cleanup unmount");
+#endif
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -1041,6 +1151,8 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_hotfix_boundaries();
+    test_hotfix_io();
     test_n2_handles_commit();
     test_basic();
     test_large_file();

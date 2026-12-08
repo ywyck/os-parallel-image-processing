@@ -111,6 +111,8 @@ static int inode_write(uint32_t ino, const fs_inode_t *in) {
     return bc_write(blk, tmp);
 }
 
+static int sync_fd(int fd);
+
 /* ---------------- 块分配与回收 ---------------- */
 
 static int block_alloc(uint32_t *out) {
@@ -148,10 +150,8 @@ static int block_free(uint32_t b) {
     int rc = bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
     if (rc) { bm_set(G.bmap, b); return rc; }
     G.sb.free_blocks++;
-    uint8_t zero[FS_BLOCK_SIZE];
-    memset(zero, 0, sizeof zero);
     bc_invalidate(b);
-    return bc_write(b, zero); /* 释放即清零，防止残留数据被误读 */
+    return 0; /* Reused blocks are zeroed by block_alloc before publication. */
 }
 
 /* ---------------- 块映射（bmap） ---------------- */
@@ -242,7 +242,17 @@ static int bmap_get(fs_inode_t *ino, uint32_t lblk, int alloc, uint32_t *pblk) {
     }
     uint32_t l2[FS_INDIRECT_PTRS];
     rc = bc_read(l1[i1], l2);
-    if (rc) return rc;
+    if (rc) {
+        if (new_l1) {
+            uint32_t child = l1[i1];
+            l1[i1] = 0;
+            if (!bc_write(ino->dindirect, l1) && !sync_fd(G.fd)) {
+                int cleanup = block_free(child);
+                if (!cleanup && new_dind && !block_free(ino->dindirect)) ino->dindirect = 0;
+            }
+        }
+        return rc;
+    }
     if (!l2[i2]) {
         if (!alloc) return -ENOENT;
         uint32_t b;
@@ -252,9 +262,9 @@ static int bmap_get(fs_inode_t *ino, uint32_t lblk, int alloc, uint32_t *pblk) {
             if (new_l1) {
                 uint32_t b1 = l1[i1];
                 l1[i1] = 0;
-                if (bc_write(ino->dindirect, l1) == 0) {
-                    (void)block_free(b1);
-                    if (new_dind && block_free(ino->dindirect) == 0) ino->dindirect = 0;
+                if (bc_write(ino->dindirect, l1) == 0 && !sync_fd(G.fd)) {
+                    int cleanup = block_free(b1);
+                    if (!cleanup && new_dind && block_free(ino->dindirect) == 0) ino->dindirect = 0;
                 }
             }
             return rc;
@@ -300,12 +310,20 @@ static ssize_t inode_read_data(fs_inode_t *ino, uint32_t off, void *buf, size_t 
     return (ssize_t)done;
 }
 
+static int write_range(uint64_t off, size_t len) {
+    uint64_t limit = ((uint64_t)FS_DIRECT + FS_INDIRECT_PTRS +
+                      (uint64_t)FS_INDIRECT_PTRS * FS_INDIRECT_PTRS) * BS;
+    if (limit > UINT32_MAX) limit = UINT32_MAX;
+    return off > limit || len > limit - off ? -EFBIG : 0;
+}
+
 /* 写入：按需分配块并更新 size。出错时返回已写入字节数并通过 err 返回错误码。 */
 static ssize_t inode_write_data(fs_inode_t *ino, uint32_t off, const void *buf, size_t len, int *err) {
     const uint8_t *in = (const uint8_t *)buf;
     size_t done = 0;
     uint8_t blk[FS_BLOCK_SIZE];
     if (err) *err = 0;
+    if (write_range(off, len)) { if (err) *err = -EFBIG; return 0; }
     while (done < len) {
         uint64_t cur_off = (uint64_t)off + done;
         if (cur_off >= UINT32_MAX) {
@@ -338,61 +356,41 @@ static ssize_t inode_write_data(fs_inode_t *ino, uint32_t off, const void *buf, 
     return (ssize_t)done;
 }
 
-/* 释放 lblk >= keep 的所有数据块，并回收不再需要的间接块 */
-static void inode_free_from(fs_inode_t *ino, uint32_t keep) {
-    for (uint32_t i = 0; i < FS_DIRECT; i++) {
-        if (i >= keep && ino->direct[i]) { block_free(ino->direct[i]); ino->direct[i] = 0; }
+/* Only reclaim a detached tree. On I/O failure leave allocated orphans for FSCK. */
+static int free_index_tree(uint32_t blk, unsigned depth) {
+    uint32_t ptrs[FS_INDIRECT_PTRS];
+    int rc = bc_read(blk, ptrs);
+    if (rc) return rc;
+    for (uint32_t i = 0; i < FS_INDIRECT_PTRS; ++i) {
+        if (!ptrs[i]) continue;
+        rc = depth == 1 ? block_free(ptrs[i]) : free_index_tree(ptrs[i], depth - 1);
+        if (rc) return rc;
     }
-    if (ino->indirect) {
-        uint32_t ptrs[FS_INDIRECT_PTRS];
-        if (bc_read(ino->indirect, ptrs) == 0) {
-            for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++) {
-                uint32_t lblk = FS_DIRECT + i;
-                if (lblk >= keep && ptrs[i]) { block_free(ptrs[i]); ptrs[i] = 0; }
-            }
-            if (keep <= FS_DIRECT) {
-                block_free(ino->indirect);
-                ino->indirect = 0;
-            } else {
-                bc_write(ino->indirect, ptrs);
-            }
-        }
-    }
-    if (ino->dindirect) {
-        uint32_t l1[FS_INDIRECT_PTRS];
-        uint32_t base = FS_DIRECT + FS_INDIRECT_PTRS;
-        if (bc_read(ino->dindirect, l1) == 0) {
-            for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++) {
-                if (!l1[i]) continue;
-                uint32_t lblk_base = base + i * FS_INDIRECT_PTRS;
-                uint32_t l2[FS_INDIRECT_PTRS];
-                if (bc_read(l1[i], l2) != 0) continue;
-                int touched = 0;
-                for (uint32_t j = 0; j < FS_INDIRECT_PTRS; j++) {
-                    uint32_t lblk = lblk_base + j;
-                    if (lblk >= keep && l2[j]) { block_free(l2[j]); l2[j] = 0; touched = 1; }
-                }
-                if (lblk_base >= keep) { /* 整个二级块都超出范围 */
-                    block_free(l1[i]);
-                    l1[i] = 0;
-                } else if (touched) {
-                    bc_write(l1[i], l2);
-                }
-            }
-            if (keep <= FS_DIRECT + FS_INDIRECT_PTRS) {
-                block_free(ino->dindirect);
-                ino->dindirect = 0;
-            } else {
-                bc_write(ino->dindirect, l1);
-            }
-        }
-    }
+    return block_free(blk);
 }
 
-static void inode_truncate(fs_inode_t *ino, uint32_t new_size) {
-    uint32_t keep = (new_size + BS - 1) / BS;
-    inode_free_from(ino, keep);
-    ino->size = new_size;
+static int inode_free_from(fs_inode_t *ino, uint32_t keep) {
+    if (keep) return -EINVAL; /* Current callers only discard the entire tree. */
+    int rc;
+    for (uint32_t i = 0; i < FS_DIRECT; ++i) {
+        if (ino->direct[i] && (rc = block_free(ino->direct[i]))) return rc;
+    }
+    if (ino->indirect && (rc = free_index_tree(ino->indirect, 1))) return rc;
+    if (ino->dindirect && (rc = free_index_tree(ino->dindirect, 2))) return rc;
+    return 0;
+}
+
+static int inode_truncate(uint32_t number, fs_inode_t *ino) {
+    fs_inode_t old = *ino, empty = *ino;
+    memset(empty.direct, 0, sizeof empty.direct);
+    empty.indirect = empty.dindirect = empty.size = 0;
+    empty.commit_flag = empty.checksum = 0;
+    int rc = inode_write(number, &empty);
+    if (rc) return rc; /* Partial detach: never free possibly referenced blocks. */
+    *ino = empty;
+    rc = sync_fd(G.fd);
+    if (rc) return rc;
+    return inode_free_from(&old, 0);
 }
 
 /* 统计 inode 实际占用的数据块数（含间接块） */
@@ -458,7 +456,8 @@ static int inode_free(uint32_t ino) {
     fs_inode_t node;
     int rc = inode_read(ino, &node);
     if (rc) return rc;
-    inode_free_from(&node, 0);
+    rc = inode_truncate(ino, &node);
+    if (rc) return rc;
     memset(&node, 0, sizeof node);
     rc = inode_write(ino, &node);
     if (rc) return rc;
@@ -571,6 +570,7 @@ static int dir_remove_at(fs_inode_t *dir, uint32_t idx) {
 
 static int split_path(const char *path, char comps[][FS_NAME_MAX + 1], int *ncomp) {
     if (!path || path[0] != '/') return -EINVAL; /* 仅支持绝对路径 */
+    if (strlen(path) >= 512) return -ENAMETOOLONG;
     int n = 0;
     const char *p = path;
     while (*p) {
@@ -1158,8 +1158,11 @@ int fs_mkdir(const char *path) {
         rc = inode_write(parent, &dir);
     }
     if (rc) {
-        if (!nd_written) inode_free_from(&nd, 0);
-        inode_free(ino);
+        if (!nd_written) {
+            /* Parent publication may be uncertain: preserve resources for FSCK. */
+            UNLOCK(); return rc;
+        }
+        /* Failed publication may have installed a reference; retain inode for FSCK. */
         UNLOCK();
         return rc;
     }
@@ -1215,7 +1218,7 @@ int fs_create(const char *path) {
         rc = inode_write(parent, &dir);
     }
     if (rc) {
-        inode_free(ino);
+        /* Failed publication may have installed a reference; retain inode for FSCK. */
         UNLOCK();
         return rc;
     }
@@ -1424,9 +1427,11 @@ static int rename_locked(const char *from, const char *to, int *published_out) {
             }
         }
         /* 先原地切换目标目录项指向 fino，成功后再移除源项并回收旧 inode */
+        if (published_out) *published_out = 1; /* includes uncertain partial publication */
         rc = dir_set_entry(tdir, tidx, tname, fino);
         if (rc) return rc;
     } else {
+        if (published_out) *published_out = 1;
         rc = dir_add(tdir, tname, fino);
         if (rc) return rc;
     }
@@ -1505,6 +1510,8 @@ static fs_file_t *fs_open_locked(const char *path, int flags) {
     }
     if (!G.mounted) { errno = EINVAL; return NULL; }
 
+    fs_file_t *f = calloc(1, sizeof *f);
+    if (!f) { errno = ENOMEM; return NULL; }
     uint32_t ino = 0;
     int rc = resolve_path(path, &ino);
     if (rc == -ENOENT && (flags & FS_O_CREAT)) {
@@ -1524,28 +1531,27 @@ static fs_file_t *fs_open_locked(const char *path, int flags) {
                         dir.mtime = now_sec();
                         rc = inode_write(parent, &dir);
                     }
-                    if (rc && ino) inode_free(ino);
+                    /* Failed directory writes can have published ino: retain for FSCK. */
                 }
             }
         }
     }
-    if (rc) {  errno = -rc; return NULL; }
+    if (rc) {  errno = -rc; free(f); return NULL; }
 
     fs_inode_t node;
     rc = inode_read(ino, &node);
-    if (rc) {  errno = -rc; return NULL; }
-    if (node.mode != FS_MODE_FILE) {  errno = EISDIR; return NULL; }
+    if (rc) {  errno = -rc; free(f); return NULL; }
+    if (node.mode != FS_MODE_FILE) {  errno = EISDIR; free(f); return NULL; }
     if ((flags & FS_O_TRUNC) && node.size > 0) {
-        inode_truncate(&node, 0);
+        rc = inode_truncate(ino, &node);
+        if (rc) { errno = -rc; free(f); return NULL; }
         node.commit_flag = 0;
         node.checksum = 0;
         node.mtime = now_sec();
         rc = inode_write(ino, &node);
-        if (rc) {  errno = -rc; return NULL; }
+        if (rc) {  errno = -rc; free(f); return NULL; }
     }
 
-    fs_file_t *f = (fs_file_t *)calloc(1, sizeof *f);
-    if (!f) {  errno = ENOMEM; return NULL; }
     f->mount_gen = G.mount_gen;
     f->ino_gen = G.ino_gen[ino];
     f->dirty = !!(flags & FS_O_COMMIT);
@@ -1583,6 +1589,7 @@ static ssize_t fs_write_locked(fs_file_t *f, const void *buf, size_t len) {
     if (rc) {  errno = -rc; return -1; }
     if (f->flags & FS_O_APPEND) f->pos = node.size;
 
+    if (write_range(f->pos, len)) { errno = EFBIG; return -1; }
     int err = 0;
     ssize_t n = inode_write_data(&node, (uint32_t)f->pos, buf, len, &err);
     if (n > 0 || err) {
@@ -1743,8 +1750,10 @@ int fs_write_atomic(const char *path, const void *data, size_t len) {
         if (!inode_read(parent, &dir) &&
             !dir_find(&dir, strrchr(tmp, '/') ? strrchr(tmp, '/') + 1 : tmp, &found, &idx) &&
             found == temp_ino && !dir_remove_at(&dir, idx)) {
-            (void)inode_write(parent, &dir);
-            (void)inode_free(temp_ino);
+            int cleanup = inode_write(parent, &dir);
+            if (!cleanup) cleanup = sync_fd(G.fd);
+            if (!cleanup) cleanup = inode_free(temp_ino);
+            if (cleanup) LOGW("temporary cleanup failed: %d; FSCK required", cleanup);
         }
     }
     UNLOCK();
