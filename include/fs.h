@@ -47,6 +47,12 @@ int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count);
 
 /** 挂载镜像；镜像必须已存在。 */
 int fs_mount(const char *image);
+/* Inspection mounts skip recovery and preserve disk evidence; unmount only closes. */
+int fs_mount_readonly(const char *image);
+int fs_mount_check(const char *image);
+/* Locked filesystem-level export, not an application-level snapshot.
+ * Returns negative errno; parent-directory sync failure may occur after publication. */
+int fs_export_image(const char *destination);
 
 /** 卸载：同步数据、标记干净关闭。 */
 int fs_unmount(void);
@@ -157,6 +163,8 @@ void fs_cache_reset_stats(void);
  * 检查镜像一致性：超级块、位图计数、inode 块引用、目录项有效性、孤儿块。
  * repair != 0 时修复可修复项（重算空闲计数、回收孤儿块、清理悬空目录项）。
  */
+/* Returns negative errno on execution failure, otherwise remaining error count.
+ * Repair rescans; ambiguous ownership and orphan inodes are retained. */
 int fs_check(int repair, char *report, size_t report_len);
 
 /** 把错误码转成可读字符串。 */

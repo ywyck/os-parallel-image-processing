@@ -448,6 +448,20 @@ static void test_dirty_mount(void) {
         if (fs_mount(img) != 0) _exit(3);
         fs_write_atomic("/keep.bin", "KEEP", 4);
         fs_write_file("/junk.tmp", "HALF-WRITTEN", 12);
+        fs_write_file("/.a0000000000009876.tmp", "USER", 4);
+        /* Simulate a crash after publication but before removing the temporary alias. */
+        fs_stat_t st;
+        if (fs_stat("/keep.bin", &st)) _exit(4);
+        int fd = open(img, O_RDWR);
+        fs_super_t sb; fs_inode_t root;
+        if (fd < 0 || pread(fd, &sb, sizeof sb, 0) != sizeof sb) _exit(5);
+        off_t roff = (off_t)sb.inode_table_blk * FS_BLOCK_SIZE + FS_ROOT_INO * FS_INODE_SIZE;
+        if (pread(fd, &root, sizeof root, roff) != sizeof root) _exit(6);
+        fs_dirent_t alias = { .ino = st.ino, .name = ".a0000000000001234.tmp" };
+        if (pwrite(fd, &alias, sizeof alias, (off_t)root.direct[0] * FS_BLOCK_SIZE + root.size) != sizeof alias) _exit(7);
+        root.size += sizeof alias;
+        if (pwrite(fd, &root, sizeof root, roff) != sizeof root) _exit(8);
+        close(fd);
         _exit(0); /* 不调用 fs_unmount */
     }
     int status = 0;
@@ -455,7 +469,9 @@ static void test_dirty_mount(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "子进程异常退出");
 
     CHECK(fs_mount(img) == 0, "崩溃后重新挂载失败");
-    CHECK(fs_exists("/junk.tmp") == 0, "残留 .tmp 应被自动清理");
+    CHECK(fs_exists("/.a0000000000001234.tmp") == 0, "已发布文件的残留临时别名应被清理");
+    CHECK(fs_exists("/junk.tmp") == 1, "普通用户 .tmp 必须保留");
+    CHECK(fs_exists("/.a0000000000009876.tmp") == 1, "名称归属不明时必须保留");
     void *d = NULL;
     size_t n = 0;
     CHECK(fs_read_verified("/keep.bin", &d, &n) == 0, "已提交文件应仍可校验读取");
@@ -1143,6 +1159,139 @@ static void test_hotfix_io(void) {
 #endif
 }
 
+static void test_n3_inspect_export(void) {
+    char img[600], backup[600], report[4096];
+    img_path(img, sizeof img, "t_n3.img"); img_path(backup, sizeof backup, "t_n3_backup.img");
+    CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "N3 mount");
+    CHECK(fs_write_atomic("/input", "image", 5) == 0, "N3 input");
+    CHECK(fs_write_atomic("/params", "params", 6) == 0, "N3 parameters");
+    CHECK(fs_write_atomic("/same", "AAAA", 4) == 0, "N3 result");
+    CHECK(fs_export_image(img) == -EINVAL, "export self rejected");
+    CHECK(fs_export_image(backup) == 0, "export image");
+#ifdef __linux__
+    void *old = NULL, *after = NULL; size_t oldlen = 0, afterlen = 0;
+    CHECK(read_host_file(backup, &old, &oldlen) == 0, "old backup");
+    g_pwrite_fail_after = 3; /* source bitmap/super writes, then target copy */
+    CHECK(fs_export_image(backup) == -EIO, "export failure");
+    g_pwrite_fail_after = -1;
+    CHECK(read_host_file(backup, &after, &afterlen) == 0 && oldlen == afterlen && !memcmp(old, after, oldlen), "old backup preserved");
+    free(old); free(after);
+#endif
+    pthread_t writer; int started = pthread_create(&writer, NULL, n2_writer, "BBBB");
+    CHECK(started == 0, "export writer");
+    CHECK(fs_export_image(backup) == 0, "concurrent export");
+    if (!started) { void *result; pthread_join(writer, &result); CHECK(!result, "export writer result"); }
+    CHECK(fs_unmount() == 0, "N3 unmount");
+    void *before = NULL, *after_ro = NULL; size_t n = 0, m = 0;
+    CHECK(read_host_file(backup, &before, &n) == 0, "snapshot dirty backup");
+    CHECK(fs_mount_readonly(backup) == 0, "readonly mount");
+    CHECK(fs_check(0, report, sizeof report) == 0, "readonly consistency: %s", report);
+    CHECK(fs_write_file("/bad", "x", 1) == -EROFS, "readonly write");
+    CHECK(fs_check(1, report, sizeof report) == -EROFS, "readonly repair");
+    void *data = NULL; size_t len = 0;
+    CHECK(fs_read_verified("/same", &data, &len) == 0 && len == 4 && (!memcmp(data, "AAAA", 4) || !memcmp(data, "BBBB", 4)), "export coherent version"); free(data);
+    CHECK(fs_read_verified("/input", &data, &len) == 0 && len == 5 && !memcmp(data, "image", 5), "export input CRC"); free(data);
+    CHECK(fs_read_verified("/params", &data, &len) == 0 && len == 6 && !memcmp(data, "params", 6), "export parameters CRC"); free(data);
+#ifdef __linux__
+    g_pread_fail_after = 0;
+    CHECK(fs_check(0, report, sizeof report) == -EIO, "FSCK read failure");
+    g_pread_fail_after = -1;
+#endif
+    CHECK(fs_unmount() == 0, "readonly unmount");
+    CHECK(read_host_file(backup, &after_ro, &m) == 0 && n == m && !memcmp(before, after_ro, n), "readonly byte preservation");
+    free(before); free(after_ro);
+    /* Correct CRC but wrong counters, plus an unreferenced allocated block. */
+    int fd = open(img, O_RDWR); fs_super_t sb;
+    CHECK(fd >= 0, "corruption open");
+    if (fd >= 0) {
+        CHECK(pread(fd, &sb, sizeof sb, 0) == sizeof sb, "read super");
+        uint8_t map[FS_BLOCK_SIZE];
+        CHECK(pread(fd, map, sizeof map, (off_t)sb.block_bitmap_blk * FS_BLOCK_SIZE) == sizeof map, "read bitmap");
+        map[(sb.total_blocks - 1) / 8] |= 1u << ((sb.total_blocks - 1) % 8);
+        CHECK(pwrite(fd, map, sizeof map, (off_t)sb.block_bitmap_blk * FS_BLOCK_SIZE) == sizeof map, "orphan block fixture");
+        fs_inode_t root;
+        off_t rloc = (off_t)sb.inode_table_blk * FS_BLOCK_SIZE + FS_ROOT_INO * FS_INODE_SIZE;
+        CHECK(pread(fd, &root, sizeof root, rloc) == sizeof root, "repair root fixture");
+        fs_dirent_t dangling = { .ino = sb.inode_count, .name = "dangling" };
+        CHECK(pwrite(fd, &dangling, sizeof dangling, (off_t)root.direct[0] * FS_BLOCK_SIZE + root.size) == sizeof dangling, "dangling fixture");
+        root.size += sizeof dangling;
+        CHECK(pwrite(fd, &root, sizeof root, rloc) == sizeof root, "dangling size");
+        sb.free_blocks = 0; sb.checksum = crc32_calc(&sb, offsetof(fs_super_t, checksum));
+        CHECK(pwrite(fd, &sb, sizeof sb, 0) == sizeof sb, "counter fixture"); close(fd);
+    }
+    CHECK(fs_mount_check(img) == 0, "repair inspection mount");
+    CHECK(fs_check(0, report, sizeof report) > 0, "detect orphan and count");
+#ifdef __linux__
+    g_pwrite_fail_after = 0;
+    CHECK(fs_check(1, report, sizeof report) == -EIO, "repair write failure");
+    g_pwrite_fail_after = -1;
+    g_fsync_fail_after = 0;
+    CHECK(fs_check(1, report, sizeof report) == -EIO, "repair sync failure");
+    g_fsync_fail_after = -1;
+#endif
+    CHECK(fs_check(1, report, sizeof report) == 0, "repair and rescan: %s", report);
+    CHECK(fs_check(1, report, sizeof report) == 0, "repair idempotence");
+    CHECK(fs_unmount() == 0, "repair unmount");
+}
+
+static void test_n3_corruption(void) {
+    for (int kind = 0; kind < 8; ++kind) {
+        char img[600], report[4096]; img_path(img, sizeof img, "t_n3_corrupt.img");
+        CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "corrupt setup");
+        CHECK(fs_write_file("/file", "payload", 7) == 0, "corrupt file");
+        fs_stat_t st; CHECK(fs_stat("/file", &st) == 0, "corrupt stat");
+        CHECK(fs_unmount() == 0, "corrupt setup unmount");
+        int fd = open(img, O_RDWR); fs_super_t sb; fs_inode_t node, root;
+        CHECK(fd >= 0, "fixture open");
+        if (fd < 0) continue;
+        CHECK(pread(fd, &sb, sizeof sb, 0) == sizeof sb, "fixture super");
+        off_t loc = (off_t)sb.inode_table_blk * FS_BLOCK_SIZE + st.ino * FS_INODE_SIZE;
+        off_t rloc = (off_t)sb.inode_table_blk * FS_BLOCK_SIZE + FS_ROOT_INO * FS_INODE_SIZE;
+        CHECK(pread(fd, &node, sizeof node, loc) == sizeof node && pread(fd, &root, sizeof root, rloc) == sizeof root, "fixture inodes");
+        if (kind == 0) node.direct[0] = sb.total_blocks;
+        if (kind == 1) node.indirect = 1;
+        if (kind == 2) node.dindirect = sb.total_blocks;
+        if (kind == 3) node.indirect = root.direct[0]; /* index aliases directory data */
+        if (kind == 4) {
+            uint8_t map[FS_BLOCK_SIZE];
+            CHECK(pread(fd, map, sizeof map, (off_t)sb.block_bitmap_blk * FS_BLOCK_SIZE) == sizeof map, "fixture bitmap");
+            map[node.direct[0] / 8] &= ~(1u << (node.direct[0] % 8));
+            CHECK(pwrite(fd, map, sizeof map, (off_t)sb.block_bitmap_blk * FS_BLOCK_SIZE) == sizeof map, "unallocated reference");
+        }
+        if (kind >= 5) {
+            fs_dirent_t de = {0};
+            if (kind == 6) { de.ino = sb.inode_count; strcpy(de.name, "dangling"); }
+            if (kind == 7) { de.ino = FS_ROOT_INO; strcpy(de.name, "cycle"); }
+            CHECK(pwrite(fd, &de, sizeof de, (off_t)root.direct[0] * FS_BLOCK_SIZE + 2 * FS_DIRENT_SIZE) == sizeof de, "directory corruption");
+        }
+        CHECK(pwrite(fd, &node, sizeof node, loc) == sizeof node, "inode corruption"); close(fd);
+        CHECK(fs_mount_readonly(img) == 0, "corrupt readonly mount");
+        CHECK(fs_check(0, report, sizeof report) > 0, "detect corruption %d: %s", kind, report);
+        CHECK(fs_unmount() == 0, "corrupt readonly unmount");
+    }
+#ifdef __linux__
+    char img[600], report[4096]; img_path(img, sizeof img, "t_n3_scan_io.img");
+    CHECK(fs_format(img, 128, 32) == 0 && fs_mount(img) == 0, "scan failure setup");
+    fs_file_t *f = fs_open("/indirect", FS_O_CREAT | FS_O_WRONLY);
+    CHECK(f != NULL, "scan indirect open");
+    if (f) {
+        CHECK(fs_seek(f, FS_DIRECT * FS_BLOCK_SIZE, SEEK_SET) == 0 && fs_write(f, "x", 1) == 1, "scan indirect write");
+        CHECK(fs_close(f) == 0, "scan indirect close");
+    }
+    CHECK(fs_unmount() == 0 && fs_mount_check(img) == 0, "scan check mount");
+    void *before = NULL, *after = NULL; size_t n = 0, m = 0;
+    CHECK(read_host_file(img, &before, &n) == 0, "scan snapshot");
+    /* super, two bitmaps, inode table, then indirect index (cached inode table). */
+    g_pread_fail_after = 4;
+    CHECK(fs_check(1, report, sizeof report) == -EIO, "index read failure aborts repair");
+    g_pread_fail_after = -1;
+    CHECK(read_host_file(img, &after, &m) == 0 && n == m && !memcmp(before, after, n), "incomplete scan never frees data");
+    free(before); free(after);
+    CHECK(fs_check(0, report, sizeof report) == 0, "sparse file remains consistent");
+    CHECK(fs_unmount() == 0, "scan check unmount");
+#endif
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -1151,6 +1300,8 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_n3_corruption();
+    test_n3_inspect_export();
     test_hotfix_boundaries();
     test_hotfix_io();
     test_n2_handles_commit();

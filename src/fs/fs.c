@@ -39,6 +39,7 @@ static struct {
     uint32_t    ibmap_bytes;
     uint32_t    bmap_bytes;
     uint32_t    alloc_hint;
+    int check_mode; /* 0 normal, 1 read-only, 2 writable inspection */
     uint64_t    mount_gen;
     pthread_mutex_t lock;
 } G = { .fd = -1, .mounted = 0, .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -810,68 +811,55 @@ out:
 
 /* ---------------- 挂载 / 卸载 ---------------- */
 
-/* 非正常关闭后的自愈：删除所有残留的 .tmp 临时文件 */
-static int cleanup_tmp(uint32_t dir_ino, int *removed) {
-    fs_inode_t dir;
-    int rc = inode_read(dir_ino, &dir);
-    if (rc) return rc;
-    if (dir.mode != FS_MODE_DIR) return 0;
+static int read_entry(fs_inode_t *node, uint32_t idx, fs_dirent_t *de);
+static int valid_name(const fs_dirent_t *de);
+static int internal_tmp(const char *name) {
+    if (strlen(name) != 22 || strncmp(name, ".a", 2) || strcmp(name + 18, ".tmp")) return 0;
+    for (unsigned i = 2; i < 18; ++i)
+        if (!strchr("0123456789abcdefABCDEF", name[i])) return 0;
+    return 1;
+}
 
-    uint32_t n = dir.size / FS_DIRENT_SIZE;
-    char (*names)[FS_NAME_MAX + 1] = (char (*)[FS_NAME_MAX + 1])calloc(n ? n : 1, FS_NAME_MAX + 1);
-    if (!names) return -ENOMEM;
-    int count = 0;
-    fs_dirent_t de;
-    for (uint32_t i = 0; i < n; i++) {
-        ssize_t got = inode_read_data(&dir, i * FS_DIRENT_SIZE, &de, sizeof de);
-        if (got < 0 || (size_t)got != sizeof de) break;
-        if (!de.ino) continue;
-        if (str_eq(de.name, ".") || str_eq(de.name, "..")) continue;
-        if (str_ends_with(de.name, ".tmp")) {
-            str_copy(names[count], FS_NAME_MAX + 1, de.name);
-            count++;
-        }
-    }
-    for (int i = 0; i < count; i++) {
-        uint32_t child = 0;
-        if (dir_find(&dir, names[i], &child, NULL) == 0) {
-            fs_inode_t cnode;
-            if (inode_read(child, &cnode) == 0 && cnode.mode == FS_MODE_FILE) {
-                uint32_t idx = 0;
-                if (dir_find(&dir, names[i], NULL, &idx) == 0) {
-                    dir_remove_at(&dir, idx);
-                    inode_free(child);
-                    if (removed) (*removed)++;
+/* Names are not ownership proof. Only remove aliases with a confirmed formal reference. */
+static int cleanup_tmp(uint32_t root, int *removed) {
+    (void)root;
+    uint32_t *formal = calloc(G.sb.inode_count, sizeof *formal);
+    if (!formal) return -ENOMEM;
+    int rc = 0;
+    for (unsigned pass = 0; pass < 2 && !rc; ++pass) {
+        for (uint32_t i = 1; i < G.sb.inode_count && !rc; ++i) {
+            if (!bm_test(G.ibmap, i)) continue;
+            fs_inode_t dir; rc = inode_read(i, &dir); if (rc) break;
+            if (dir.mode != FS_MODE_DIR) continue;
+            if (dir.size % FS_DIRENT_SIZE) { rc = -EIO; break; }
+            for (uint32_t j = 0; j < dir.size / FS_DIRENT_SIZE; ++j) {
+                fs_dirent_t de; rc = read_entry(&dir, j, &de); if (rc) break;
+                if (!de.ino) continue;
+                if (!valid_name(&de) || de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino)) { rc = -EIO; break; }
+                if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
+                if (!pass && !internal_tmp(de.name)) formal[de.ino] = 1;
+                if (pass && internal_tmp(de.name)) {
+                    fs_inode_t child; rc = inode_read(de.ino, &child); if (rc) break;
+                    if (!formal[de.ino] || child.mode != FS_MODE_FILE) {
+                        LOGW("ambiguous temporary name retained (inode %u); manual FSCK required", de.ino);
+                        continue;
+                    }
+                    rc = dir_remove_at(&dir, j);
+                    if (!rc) rc = inode_write(i, &dir);
+                    if (!rc) rc = sync_fd(G.fd);
+                    if (rc) break;
+                    ++*removed; /* Never free an inode that still has a formal reference. */
                 }
             }
         }
     }
-    if (count > 0) {
-        dir.mtime = now_sec();
-        inode_write(dir_ino, &dir);
-    }
-    /* 递归子目录 */
-    rc = inode_read(dir_ino, &dir);
-    if (!rc) {
-        n = dir.size / FS_DIRENT_SIZE;
-        for (uint32_t i = 0; i < n; i++) {
-            ssize_t got = inode_read_data(&dir, i * FS_DIRENT_SIZE, &de, sizeof de);
-            if (got < 0 || (size_t)got != sizeof de) break;
-            if (!de.ino) continue;
-            if (str_eq(de.name, ".") || str_eq(de.name, "..")) continue;
-            fs_inode_t cnode;
-            if (inode_read(de.ino, &cnode) == 0 && cnode.mode == FS_MODE_DIR)
-                cleanup_tmp(de.ino, removed);
-        }
-    }
-    free(names);
-    return 0;
+    free(formal); return rc;
 }
 
-int fs_mount(const char *image) {
+static int mount_mode(const char *image, int mode) {
     if (G.mounted) return -EBUSY;
     if (!image) return -EINVAL;
-    int fd = open(image, O_RDWR);
+    int fd = open(image, mode == 1 ? O_RDONLY : O_RDWR);
     if (fd < 0) return -errno;
 
     struct stat st;
@@ -909,6 +897,7 @@ int fs_mount(const char *image) {
 
     LOCK();
     G.fd = fd;
+    G.check_mode = mode;
     bc_set_fd(fd);
     bc_init(64); /* 默认缓存 64 块 = 256KB */
     G.sb = sb;
@@ -957,6 +946,11 @@ int fs_mount(const char *image) {
         return rc;
     }
 
+    if (mode) {
+        G.mounted = 1;
+        str_copy(G.image, sizeof G.image, image);
+        UNLOCK(); return 0;
+    }
     /* 位图是权威来源，重算空闲计数 */
     G.sb.free_blocks = sb.total_blocks - bm_count(G.bmap, sb.total_blocks);
     G.sb.free_inodes = sb.inode_count - bm_count(G.ibmap, sb.inode_count);
@@ -964,7 +958,7 @@ int fs_mount(const char *image) {
     int dirty = !sb.clean;
     if (dirty) {
         int removed = 0;
-        cleanup_tmp(G.sb.root_ino, &removed);
+        rc = cleanup_tmp(G.sb.root_ino, &removed);
         LOGW("文件系统非正常卸载，已清理 %d 个残留临时文件", removed);
     }
 
@@ -972,7 +966,7 @@ int fs_mount(const char *image) {
     G.sb.mount_count++;
     G.sb.last_mount_time = now_sec();
     str_copy(G.image, sizeof G.image, image);
-    rc = sb_write();
+    if (!rc) rc = sb_write();
     if (!rc) rc = sync_fd(fd);
     if (rc) {
         bc_shutdown();
@@ -990,10 +984,16 @@ int fs_mount(const char *image) {
     return 0;
 }
 
+int fs_mount(const char *image) { return mount_mode(image, 0); }
+int fs_mount_readonly(const char *image) { return mount_mode(image, 1); }
+int fs_mount_check(const char *image) { return mount_mode(image, 2); }
+
 int fs_unmount(void) {
     if (!G.mounted) return -EINVAL;
     LOCK();
-    int rc = bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
+    int rc = 0;
+    if (G.check_mode) goto release;
+    rc = bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
     if (!rc) rc = bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
     G.sb.clean = 0;
     G.sb.last_write_time = now_sec();
@@ -1009,6 +1009,7 @@ int fs_unmount(void) {
         G.sb.clean = 0;
         if (!sb_write()) (void)sync_fd(G.fd);
     }
+release:
     bc_shutdown();
     free(G.ibmap); free(G.bmap); free(G.ino_gen);
     G.ibmap = G.bmap = NULL;
@@ -1022,6 +1023,7 @@ int fs_unmount(void) {
 }
 
 int fs_sync(void) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     int rc = bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
@@ -1031,6 +1033,66 @@ int fs_sync(void) {
     if (!rc) rc = sync_fd(G.fd);
     UNLOCK();
     return rc;
+}
+
+int fs_export_image(const char *destination) {
+    if (!destination || !*destination) return -EINVAL;
+    LOCK();
+    int rc = 0, out = -1, dirfd = -1, published = 0, created = 0;
+    char *tmp = NULL, *parent = NULL;
+    struct stat source, target;
+    if (!G.mounted) { rc = -EINVAL; goto done; }
+    if (fstat(G.fd, &source)) { rc = -errno; goto done; }
+    if ((uint64_t)source.st_size != (uint64_t)G.sb.total_blocks * BS) { rc = -EIO; goto done; }
+    if (!stat(destination, &target)) {
+        if (source.st_dev == target.st_dev && source.st_ino == target.st_ino) { rc = -EINVAL; goto done; }
+    } else if (errno != ENOENT) { rc = -errno; goto done; }
+    if (G.check_mode != 1) {
+        rc = bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
+        if (!rc) rc = bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
+        if (!rc) rc = sb_write();
+        if (!rc) rc = sync_fd(G.fd);
+        if (rc) goto done;
+    }
+    size_t n = strlen(destination);
+    if (n > SIZE_MAX - 16) { rc = -ENAMETOOLONG; goto done; }
+    tmp = malloc(n + 16); parent = strdup(destination);
+    if (!tmp || !parent) { rc = -ENOMEM; goto done; }
+    snprintf(tmp, n + 16, "%s.XXXXXX", destination);
+    char *slash = strrchr(parent, '/');
+    if (slash) { if (slash == parent) slash[1] = 0; else *slash = 0; }
+    else strcpy(parent, ".");
+    dirfd = open(parent, O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0) { rc = -errno; goto done; }
+    out = mkstemp(tmp);
+    if (out < 0) { rc = -errno; goto done; }
+    created = 1;
+    uint8_t buf[FS_BLOCK_SIZE];
+    for (off_t off = 0; off < source.st_size;) {
+        size_t want = (uint64_t)(source.st_size - off) < sizeof buf ? (size_t)(source.st_size - off) : sizeof buf;
+        ssize_t got = pread(G.fd, buf, want, off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { rc = got < 0 ? -errno : -EIO; goto done; }
+        size_t written = 0;
+        while (written < (size_t)got) {
+            ssize_t w = pwrite(out, buf + written, (size_t)got - written, off + (off_t)written);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { rc = w < 0 ? -errno : -EIO; goto done; }
+            written += (size_t)w;
+        }
+        off += got;
+    }
+    rc = sync_fd(out); if (rc) goto done;
+    if (close(out)) { rc = -errno; out = -1; goto done; } out = -1;
+    if (rename(tmp, destination)) { rc = -errno; goto done; }
+    published = 1;
+    rc = sync_fd(dirfd); /* Failure here means publication durability is uncertain. */
+done:
+    if (out >= 0 && close(out) && !rc) rc = -errno;
+    if (created && !published) unlink(tmp);
+    if (dirfd >= 0 && close(dirfd) && !rc) rc = -errno;
+    free(tmp); free(parent);
+    UNLOCK(); return rc;
 }
 
 int fs_is_mounted(void) { return G.mounted; }
@@ -1128,6 +1190,7 @@ int fs_readdir(const char *path, fs_dir_cb cb, void *arg) {
 /* ---------------- 目录与文件管理 ---------------- */
 
 int fs_mkdir(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     uint32_t parent = 0;
@@ -1171,6 +1234,7 @@ int fs_mkdir(const char *path) {
 }
 
 int fs_mkdir_p(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     char comps[MAX_DEPTH][FS_NAME_MAX + 1];
     int n = 0;
@@ -1199,6 +1263,7 @@ int fs_mkdir_p(const char *path) {
 }
 
 int fs_create(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     uint32_t parent = 0;
@@ -1227,6 +1292,7 @@ int fs_create(const char *path) {
 }
 
 int fs_unlink(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     uint32_t parent = 0;
@@ -1262,6 +1328,7 @@ int fs_unlink(const char *path) {
 }
 
 int fs_rmdir(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     uint32_t parent = 0;
@@ -1324,6 +1391,7 @@ static int remove_tree_ino(uint32_t ino) {
 }
 
 int fs_remove_tree(const char *path) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     uint32_t ino = 0;
@@ -1480,6 +1548,7 @@ static int rename_locked(const char *from, const char *to, int *published_out) {
 }
 
 int fs_rename(const char *from, const char *to) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!G.mounted) return -EINVAL;
     LOCK();
     int rc = rename_locked(from, to, NULL);
@@ -1503,6 +1572,7 @@ static int handle_valid(const fs_file_t *f) {
 }
 
 static fs_file_t *fs_open_locked(const char *path, int flags) {
+    if (G.check_mode == 1 && (flags != FS_O_RDONLY)) { errno = EROFS; return NULL; }
     int mode = flags & FS_O_RDWR;
     if (!path || !mode || (flags & ~(FS_O_RDWR | FS_O_CREAT | FS_O_TRUNC | FS_O_APPEND | FS_O_COMMIT)) ||
         (mode == FS_O_RDONLY && (flags & (FS_O_CREAT | FS_O_TRUNC | FS_O_APPEND | FS_O_COMMIT)))) {
@@ -1580,6 +1650,7 @@ ssize_t fs_read(fs_file_t *f, void *buf, size_t len) {
 }
 
 static ssize_t fs_write_locked(fs_file_t *f, const void *buf, size_t len) {
+    if (G.check_mode == 1) { errno = EROFS; return -1; }
     if (!f || (f->flags & FS_O_RDWR) == FS_O_RDONLY) { errno = EBADF; return -1; }
     if (!G.mounted) { errno = EINVAL; return -1; }
 
@@ -1707,6 +1778,7 @@ int fs_write_file(const char *path, const void *data, size_t len) {
 }
 
 int fs_write_atomic(const char *path, const void *data, size_t len) {
+    if (G.check_mode == 1 && G.mounted) return -EROFS;
     if (!path || (!data && len)) return -EINVAL;
     pthread_mutex_lock(&g_atomic_lock);
     LOCK();
@@ -1846,251 +1918,174 @@ void fs_cache_reset_stats(void) {
 /* ---------------- 一致性检查 ---------------- */
 
 typedef struct {
-    buf_t   rep;
-    uint8_t *ref_bm;     /* 被引用的数据块 */
-    uint32_t ref_count;
-    uint32_t errors;
-    uint32_t warnings;
+    uint8_t *refs;
+    unsigned errors;
+    int trusted;
+    char *report;
+    size_t capacity, used;
 } chk_ctx_t;
 
-static void chk_add(chk_ctx_t *c, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    char tmp[512];
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
-    va_end(ap);
-    buf_append_str(&c->rep, tmp);
-    buf_append_str(&c->rep, "\n");
+static void chk_error(chk_ctx_t *c, const char *text, uint32_t ino) {
+    c->errors++;
+    if (c->report && c->used < c->capacity) {
+        int n = snprintf(c->report + c->used, c->capacity - c->used, "%s: %u\n", text, ino);
+        if (n > 0) c->used += (size_t)n < c->capacity - c->used ? (size_t)n : c->capacity - c->used;
+    }
 }
 
-static int walk_blocks(chk_ctx_t *c, uint32_t ino, fs_inode_t *node) {
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < FS_DIRECT; i++) {
-        uint32_t b = node->direct[i];
-        if (!b) continue;
-        if (b < G.sb.data_blk || b >= G.sb.total_blocks) {
-            chk_add(c, "[错误] inode %u 直接块 %u 指向非法块 %u", ino, i, b);
-            c->errors++;
-            continue;
-        }
-        if (!bm_test(G.bmap, b)) {
-            chk_add(c, "[错误] inode %u 引用了未分配块 %u", ino, b);
-            c->errors++;
-        }
-        if (bm_test(c->ref_bm, b)) {
-            chk_add(c, "[错误] 块 %u 被重复引用（inode %u）", b, ino);
-            c->errors++;
-        }
-        bm_set(c->ref_bm, b);
-        count++;
+static int scan_block(chk_ctx_t *c, uint32_t block, unsigned depth) {
+    if (!block) return 0;
+    if (block < G.sb.data_blk || block >= G.sb.total_blocks) {
+        chk_error(c, "invalid/reserved block reference", block); c->trusted = 0; return 0;
     }
-    if (node->indirect) {
-        uint32_t b = node->indirect;
-        if (b < G.sb.data_blk || b >= G.sb.total_blocks || !bm_test(G.bmap, b)) {
-            chk_add(c, "[错误] inode %u 一级间接块非法 %u", ino, b);
-            c->errors++;
-        } else {
-            if (!bm_test(c->ref_bm, b)) { bm_set(c->ref_bm, b); count++; }
-            uint32_t ptrs[FS_INDIRECT_PTRS];
-            if (bc_read(b, ptrs) == 0) {
-                for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++) {
-                    uint32_t pb = ptrs[i];
-                    if (!pb) continue;
-                    if (pb < G.sb.data_blk || pb >= G.sb.total_blocks || !bm_test(G.bmap, pb)) {
-                        chk_add(c, "[错误] inode %u 间接块项 %u 非法 %u", ino, i, pb);
-                        c->errors++;
-                        continue;
-                    }
-                    if (bm_test(c->ref_bm, pb)) {
-                        chk_add(c, "[错误] 块 %u 被重复引用（inode %u）", pb, ino);
-                        c->errors++;
-                    }
-                    bm_set(c->ref_bm, pb);
-                    count++;
-                }
-            }
-        }
+    if (bm_test(c->refs, block)) {
+        chk_error(c, "duplicate block/index reference", block); c->trusted = 0; return 0;
     }
-    if (node->dindirect) {
-        uint32_t b = node->dindirect;
-        if (b < G.sb.data_blk || b >= G.sb.total_blocks || !bm_test(G.bmap, b)) {
-            chk_add(c, "[错误] inode %u 二级间接块非法 %u", ino, b);
-            c->errors++;
-        } else {
-            if (!bm_test(c->ref_bm, b)) { bm_set(c->ref_bm, b); count++; }
-            uint32_t l1[FS_INDIRECT_PTRS];
-            if (bc_read(b, l1) == 0) {
-                for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++) {
-                    if (!l1[i]) continue;
-                    if (l1[i] < G.sb.data_blk || l1[i] >= G.sb.total_blocks || !bm_test(G.bmap, l1[i])) {
-                        chk_add(c, "[错误] inode %u 二级间接项 %u 非法 %u", ino, i, l1[i]);
-                        c->errors++;
-                        continue;
-                    }
-                    if (!bm_test(c->ref_bm, l1[i])) { bm_set(c->ref_bm, l1[i]); count++; }
-                    uint32_t l2[FS_INDIRECT_PTRS];
-                    if (bc_read(l1[i], l2) != 0) continue;
-                    for (uint32_t j = 0; j < FS_INDIRECT_PTRS; j++) {
-                        uint32_t pb = l2[j];
-                        if (!pb) continue;
-                        if (pb < G.sb.data_blk || pb >= G.sb.total_blocks || !bm_test(G.bmap, pb)) {
-                            chk_add(c, "[错误] inode %u 二级数据块 %u 非法 %u", ino, j, pb);
-                            c->errors++;
-                            continue;
-                        }
-                        if (bm_test(c->ref_bm, pb)) {
-                            chk_add(c, "[错误] 块 %u 被重复引用（inode %u）", pb, ino);
-                            c->errors++;
-                        }
-                        bm_set(c->ref_bm, pb);
-                        count++;
-                    }
-                }
-            }
+    bm_set(c->refs, block);
+    if (!bm_test(G.bmap, block)) { chk_error(c, "unallocated block reference", block); c->trusted = 0; }
+    if (depth) {
+        uint32_t ptrs[FS_INDIRECT_PTRS];
+        int rc = bc_read(block, ptrs);
+        if (rc) return rc;
+        for (uint32_t i = 0; i < FS_INDIRECT_PTRS; ++i) {
+            rc = scan_block(c, ptrs[i], depth - 1);
+            if (rc) return rc;
         }
-    }
-    uint32_t expect = (node->size + BS - 1) / BS;
-    if (node->mode == FS_MODE_FILE && count < expect) {
-        chk_add(c, "[警告] inode %u 大小 %u 需要 %u 块，实际引用 %u 块", ino, node->size, expect, count);
-        c->warnings++;
     }
     return 0;
 }
 
+static int valid_name(const fs_dirent_t *de) {
+    return memchr(de->name, 0, sizeof de->name) && de->name[0] && !strchr(de->name, '/');
+}
+
+static int read_entry(fs_inode_t *node, uint32_t idx, fs_dirent_t *de) {
+    ssize_t n = inode_read_data(node, idx * FS_DIRENT_SIZE, de, sizeof *de);
+    return n < 0 ? (int)n : (size_t)n == sizeof *de ? 0 : -EIO;
+}
+
+/* Lock held. Full scan first; only unambiguous candidates are changed afterwards. */
+static int check_locked(int repair, char *report, size_t report_len) {
+    chk_ctx_t c = { .trusted = 1, .report = report, .capacity = report_len };
+    if (report && report_len) report[0] = 0;
+    fs_inode_t *nodes = calloc(G.sb.inode_count, sizeof *nodes);
+    uint32_t *parent = calloc(G.sb.inode_count, sizeof *parent);
+    uint32_t *queue = calloc(G.sb.inode_count, sizeof *queue);
+    c.refs = calloc(1, G.bmap_bytes);
+    int rc = 0;
+    if (!nodes || !parent || !queue || !c.refs) { rc = -ENOMEM; goto out; }
+    /* Bypass cached reads. Bitmaps come from disk; normal mounted counters remain live. */
+    bc_invalidate_all();
+    fs_super_t disk;
+    rc = bc_read(0, &disk);
+    if (rc) goto out;
+    if (disk.checksum != sb_checksum(&disk) || disk.magic != FS_MAGIC ||
+        disk.version != FS_VERSION || disk.block_size != BS ||
+        memcmp(&disk.total_blocks, &G.sb.total_blocks, 10 * sizeof(uint32_t))) {
+        chk_error(&c, "superblock mismatch", 0); c.trusted = 0;
+    }
+    for (unsigned which = 0; which < 2; ++which) {
+        uint8_t *map = which ? G.bmap : G.ibmap;
+        uint32_t bytes = which ? G.bmap_bytes : G.ibmap_bytes;
+        uint32_t start = which ? G.sb.block_bitmap_blk : G.sb.inode_bitmap_blk;
+        for (uint32_t off = 0; off < bytes; off += BS) {
+            uint8_t buf[FS_BLOCK_SIZE];
+            rc = bc_read(start + off / BS, buf); if (rc) goto out;
+            memcpy(map + off, buf, bytes - off < BS ? bytes - off : BS);
+        }
+    }
+    if (!bm_test(G.ibmap, 0)) { chk_error(&c, "reserved inode unallocated", 0); c.trusted = 0; }
+    for (uint32_t i = 0; i < G.sb.data_blk; ++i)
+        if (!bm_test(G.bmap, i)) { chk_error(&c, "reserved block unallocated", i); c.trusted = 0; }
+    for (uint32_t i = 1; i < G.sb.inode_count; ++i) {
+        if (!bm_test(G.ibmap, i)) continue;
+        rc = inode_read(i, &nodes[i]); if (rc) goto out;
+        if (nodes[i].mode != FS_MODE_FILE && nodes[i].mode != FS_MODE_DIR) {
+            chk_error(&c, "invalid inode type", i); c.trusted = 0;
+        }
+        for (unsigned j = 0; j < FS_DIRECT; ++j) {
+            rc = scan_block(&c, nodes[i].direct[j], 0); if (rc) goto out;
+        }
+        rc = scan_block(&c, nodes[i].indirect, 1); if (rc) goto out;
+        rc = scan_block(&c, nodes[i].dindirect, 2); if (rc) goto out;
+    }
+    if (nodes[FS_ROOT_INO].mode != FS_MODE_DIR) {
+        chk_error(&c, "invalid root", FS_ROOT_INO); c.trusted = 0;
+    }
+    /* Validate every directory, including unreachable directories, before repairs. */
+    for (uint32_t i = 1; i < G.sb.inode_count; ++i) {
+        if (nodes[i].mode != FS_MODE_DIR) continue;
+        if (nodes[i].size % FS_DIRENT_SIZE) { chk_error(&c, "directory size", i); c.trusted = 0; }
+        unsigned dot = 0, dotdot = 0;
+        for (uint32_t j = 0; j < nodes[i].size / FS_DIRENT_SIZE; ++j) {
+            fs_dirent_t de; rc = read_entry(&nodes[i], j, &de); if (rc) goto out;
+            if (!de.ino) continue;
+            if (!valid_name(&de)) { chk_error(&c, "invalid directory name", i); c.trusted = 0; continue; }
+            if (!strcmp(de.name, ".")) {
+                dot++; if (de.ino != i) { chk_error(&c, "wrong dot", i); c.trusted = 0; }
+            } else if (!strcmp(de.name, "..")) {
+                dotdot++;
+                if (de.ino >= G.sb.inode_count || nodes[de.ino].mode != FS_MODE_DIR) {
+                    chk_error(&c, "invalid dotdot", i); c.trusted = 0;
+                }
+            } else if (de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino) || !nodes[de.ino].mode)
+                chk_error(&c, "dangling directory entry", i);
+        }
+        if (dot != 1 || dotdot != 1) { chk_error(&c, "missing/duplicate dot entries", i); c.trusted = 0; }
+    }
+    uint32_t head = 0, tail = 0;
+    parent[FS_ROOT_INO] = FS_ROOT_INO; queue[tail++] = FS_ROOT_INO;
+    while (head < tail) {
+        uint32_t i = queue[head++];
+        if (nodes[i].mode != FS_MODE_DIR) continue;
+        for (uint32_t j = 0; j < nodes[i].size / FS_DIRENT_SIZE; ++j) {
+            fs_dirent_t de; rc = read_entry(&nodes[i], j, &de); if (rc) goto out;
+            if (!de.ino || !valid_name(&de) || de.ino >= G.sb.inode_count || !nodes[de.ino].mode) continue;
+            if (!strcmp(de.name, ".")) continue;
+            if (!strcmp(de.name, "..")) {
+                if (de.ino != parent[i]) { chk_error(&c, "wrong parent", i); c.trusted = 0; }
+                continue;
+            }
+            if (parent[de.ino]) { chk_error(&c, "cycle/multiple references", de.ino); c.trusted = 0; }
+            else { parent[de.ino] = i; queue[tail++] = de.ino; }
+        }
+    }
+    for (uint32_t i = 1; i < G.sb.inode_count; ++i)
+        if (bm_test(G.ibmap, i) && !parent[i]) chk_error(&c, "orphan inode retained", i);
+    for (uint32_t b = G.sb.data_blk; b < G.sb.total_blocks; ++b)
+        if (bm_test(G.bmap, b) && !bm_test(c.refs, b)) chk_error(&c, "orphan block", b);
+    if (G.sb.free_blocks != G.sb.total_blocks - bm_count(G.bmap, G.sb.total_blocks)) chk_error(&c, "free block count", 0);
+    if (G.sb.free_inodes != G.sb.inode_count - bm_count(G.ibmap, G.sb.inode_count)) chk_error(&c, "free inode count", 0);
+    if (repair && c.trusted) {
+        for (uint32_t i = 1; i < G.sb.inode_count; ++i) {
+            if (nodes[i].mode != FS_MODE_DIR) continue;
+            for (uint32_t j = 0; j < nodes[i].size / FS_DIRENT_SIZE; ++j) {
+                fs_dirent_t de; rc = read_entry(&nodes[i], j, &de); if (rc) goto out;
+                if (de.ino && strcmp(de.name, ".") && strcmp(de.name, "..") &&
+                    (de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino) || !nodes[de.ino].mode)) {
+                    rc = dir_remove_at(&nodes[i], j); if (rc) goto out;
+                }
+            }
+        }
+        for (uint32_t b = G.sb.data_blk; b < G.sb.total_blocks; ++b) {
+            if (bm_test(G.bmap, b) && !bm_test(c.refs, b)) { rc = block_free(b); if (rc) goto out; }
+        }
+        G.sb.free_blocks = G.sb.total_blocks - bm_count(G.bmap, G.sb.total_blocks);
+        G.sb.free_inodes = G.sb.inode_count - bm_count(G.ibmap, G.sb.inode_count);
+        rc = sb_write(); if (!rc) rc = sync_fd(G.fd);
+        if (rc) goto out;
+    }
+    rc = (int)c.errors;
+out:
+    free(nodes); free(parent); free(queue); free(c.refs);
+    if (rc >= 0 && repair && c.trusted) return check_locked(0, report, report_len);
+    return rc;
+}
+
 int fs_check(int repair, char *report, size_t report_len) {
-    if (!G.mounted) return -EINVAL;
     LOCK();
-    chk_ctx_t c;
-    memset(&c, 0, sizeof c);
-    buf_init(&c.rep);
-    c.ref_bm = (uint8_t *)calloc(1, G.bmap_bytes);
-    if (!c.ref_bm) { UNLOCK(); return -ENOMEM; }
-
-    /* 1. 超级块：重新从磁盘读取，校验落盘内容（内存副本可能已被更新但尚未写回） */
-    {
-        fs_super_t disk;
-        if (bc_read(0, &disk) != 0) {
-            chk_add(&c, "[错误] 超级块读取失败");
-            c.errors++;
-        } else {
-            if (disk.magic != FS_MAGIC || disk.version != FS_VERSION || disk.block_size != BS) {
-                chk_add(&c, "[错误] 超级块魔数或版本非法");
-                c.errors++;
-            }
-            if (disk.checksum != sb_checksum(&disk)) {
-                chk_add(&c, "[错误] 超级块校验和不匹配");
-                c.errors++;
-            }
-            if (disk.total_blocks != G.sb.total_blocks || disk.data_blk != G.sb.data_blk ||
-                disk.inode_count != G.sb.inode_count) {
-                chk_add(&c, "[错误] 磁盘超级块布局与内存不一致");
-                c.errors++;
-            }
-        }
-    }
-
-    /* 2. 位图计数 */
-    uint32_t used_blocks = bm_count(G.bmap, G.sb.total_blocks);
-    uint32_t used_inodes = bm_count(G.ibmap, G.sb.inode_count);
-    if (G.sb.free_blocks != G.sb.total_blocks - used_blocks) {
-        chk_add(&c, "[错误] 空闲块计数不一致：记录 %u，实际 %u", G.sb.free_blocks,
-                G.sb.total_blocks - used_blocks);
-        c.errors++;
-        if (repair) G.sb.free_blocks = G.sb.total_blocks - used_blocks;
-    }
-    if (G.sb.free_inodes != G.sb.inode_count - used_inodes) {
-        chk_add(&c, "[错误] 空闲 inode 计数不一致：记录 %u，实际 %u", G.sb.free_inodes,
-                G.sb.inode_count - used_inodes);
-        c.errors++;
-        if (repair) G.sb.free_inodes = G.sb.inode_count - used_inodes;
-    }
-
-    /* 3. inode 与块引用 */
-    for (uint32_t ino = 1; ino < G.sb.inode_count; ino++) {
-        if (!bm_test(G.ibmap, ino)) continue;
-        fs_inode_t node;
-        if (inode_read(ino, &node) != 0) {
-            chk_add(&c, "[错误] inode %u 读取失败", ino);
-            c.errors++;
-            continue;
-        }
-        if (node.mode == FS_MODE_FREE) {
-            chk_add(&c, "[错误] inode %u 位图标记已用但内容为空", ino);
-            c.errors++;
-            if (repair) { bm_clear(G.ibmap, ino); }
-            continue;
-        }
-        walk_blocks(&c, ino, &node);
-
-        /* 4. 目录项检查 */
-        if (node.mode == FS_MODE_DIR) {
-            uint32_t n = node.size / FS_DIRENT_SIZE;
-            int has_dot = 0, has_dotdot = 0;
-            for (uint32_t i = 0; i < n; i++) {
-                fs_dirent_t de;
-                ssize_t got = inode_read_data(&node, i * FS_DIRENT_SIZE, &de, sizeof de);
-                if (got < 0 || (size_t)got != sizeof de) break;
-                if (!de.ino) continue;
-                if (str_eq(de.name, ".")) { has_dot = 1; continue; }
-                if (str_eq(de.name, "..")) { has_dotdot = 1; continue; }
-                if (de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino)) {
-                    chk_add(&c, "[错误] 目录 inode %u 的项 %s 指向未分配 inode %u", ino, de.name, de.ino);
-                    c.errors++;
-                    if (repair) {
-                        fs_dirent_t zero;
-                        memset(&zero, 0, sizeof zero);
-                        int err = 0;
-                        inode_write_data(&node, i * FS_DIRENT_SIZE, &zero, sizeof zero, &err);
-                    }
-                    continue;
-                }
-                fs_inode_t child;
-                if (inode_read(de.ino, &child) != 0 || child.mode == FS_MODE_FREE) {
-                    chk_add(&c, "[错误] 目录 inode %u 的项 %s 指向空 inode %u", ino, de.name, de.ino);
-                    c.errors++;
-                }
-            }
-            if (!has_dot || !has_dotdot) {
-                chk_add(&c, "[警告] 目录 inode %u 缺少 . 或 .. 项", ino);
-                c.warnings++;
-            }
-            if (repair) inode_write(ino, &node);
-        }
-    }
-
-    /* 5. 孤儿块（标记已用但无人引用） */
-    uint32_t orphans = 0;
-    for (uint32_t b = G.sb.data_blk; b < G.sb.total_blocks; b++) {
-        if (bm_test(G.bmap, b) && !bm_test(c.ref_bm, b)) orphans++;
-    }
-    if (orphans) {
-        chk_add(&c, "[警告] 发现 %u 个孤儿块（已分配但无 inode 引用）", orphans);
-        c.warnings++;
-        if (repair) {
-            for (uint32_t b = G.sb.data_blk; b < G.sb.total_blocks; b++)
-                if (bm_test(G.bmap, b) && !bm_test(c.ref_bm, b)) block_free(b);
-            chk_add(&c, "[修复] 已回收 %u 个孤儿块", orphans);
-        }
-    }
-
-    if (repair) {
-        bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
-        bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
-        sb_write();
-        fsync(G.fd);
-    }
-
-    chk_add(&c, "检查完成：错误 %u，警告 %u", c.errors, c.warnings);
-    if (report && report_len) {
-        size_t n = c.rep.len < report_len - 1 ? c.rep.len : report_len - 1;
-        memcpy(report, c.rep.data ? (const char *)c.rep.data : "", n);
-        report[n] = '\0';
-    }
-    int errs = (int)c.errors;
-    buf_free(&c.rep);
-    free(c.ref_bm);
-    UNLOCK();
-    return errs;
+    int rc = !G.mounted ? -EINVAL : repair && G.check_mode == 1 ? -EROFS : check_locked(repair, report, report_len);
+    UNLOCK(); return rc;
 }
 
 const char *fs_strerror(int err) {
