@@ -1022,7 +1022,9 @@ static void test_n2_handles_commit(void) {
         CHECK(fs_close(f) == -1, "stale mount close");
     }
 #ifdef __linux__
-    g_fsync_fail_after = 1;
+    /* Existing-target replacement: commit sync, old-inode detach sync, final sync.
+     * Fail the third sync, after old resources have actually been reclaimed. */
+    g_fsync_fail_after = 2;
     CHECK(fs_write_atomic("/new", "next", 4) == -EIO, "final sync failure");
     g_fsync_fail_after = -1;
     data = NULL; len = 0;
@@ -1055,9 +1057,48 @@ static void test_n2_handles_commit(void) {
         CHECK(fs_close(f) == 0, "block failure close");
     }
 #endif
-    char report[1024];
-    CHECK(fs_check(0, report, sizeof report) == 0, "N2 consistency");
+    /* This 128-block/32-inode fixture fits its complete diagnostic report here. */
+    char report[65536] = {0};
+    int consistency = fs_check(0, report, sizeof report);
+    CHECK(consistency == 0, "N2 consistency (rc=%d):\n%s", consistency, report);
     CHECK(fs_unmount() == 0, "unmount");
+}
+
+/* Keep the former injection point covered separately: a failed detach barrier
+ * must not free blocks whose on-disk references are not durably removed. */
+static void test_replacement_reclaim_sync_failure(void) {
+#ifdef __linux__
+    char img[600], report[65536] = {0};
+    img_path(img, sizeof img, "t_reclaim_sync.img");
+    CHECK(fs_format(img, 128, 32) == 0, "reclaim sync format");
+    CHECK(fs_mount(img) == 0, "reclaim sync mount");
+    CHECK(fs_write_atomic("/target", "old", 3) == 0, "reclaim sync old target");
+    fs_space_t before, after;
+    fs_stat_t old, published;
+    CHECK(fs_statfs(&before) == 0 && fs_stat("/target", &old) == 0,
+          "reclaim sync initial resources");
+    g_fsync_fail_after = 1; /* Commit succeeds; old-inode detach sync fails persistently. */
+    CHECK(fs_write_atomic("/target", "new", 3) == -EIO,
+          "reclaim barrier failure must propagate");
+    g_fsync_fail_after = -1;
+    void *data = NULL; size_t len = 0;
+    CHECK(fs_read_verified("/target", &data, &len) == 0 && len == 3 &&
+          !memcmp(data, "new", 3), "reclaim failure preserves published content");
+    free(data);
+    CHECK(fs_stat("/target", &published) == 0 && published.ino != old.ino,
+          "published file uses new inode");
+    CHECK(fs_statfs(&after) == 0 && after.free_blocks + 1 == before.free_blocks &&
+          after.free_inodes + 1 == before.free_inodes,
+          "failed barrier retains old block and inode allocations");
+    int errors = fs_check(0, report, sizeof report);
+    CHECK(errors > 0 && strstr(report, "orphan inode retained") &&
+          strstr(report, "orphan block"),
+          "FSCK must diagnose retained resources (rc=%d):\n%s", errors, report);
+    CHECK(fs_statfs(&after) == 0 && after.free_blocks + 1 == before.free_blocks &&
+          after.free_inodes + 1 == before.free_inodes,
+          "readonly FSCK must not reclaim uncertain resources");
+    CHECK(fs_unmount() == 0, "reclaim sync unmount");
+#endif
 }
 
 static void test_hotfix_boundaries(void) {
@@ -1305,6 +1346,7 @@ int main(int argc, char **argv) {
     test_hotfix_boundaries();
     test_hotfix_io();
     test_n2_handles_commit();
+    test_replacement_reclaim_sync_failure();
     test_basic();
     test_large_file();
     test_seek();
