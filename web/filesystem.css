@@ -1,0 +1,48 @@
+.filesystem-page { --fs-soft: #f6f8fb; }
+.workspace-nav { display: flex; flex-wrap: wrap; gap: 8px; }
+.workspace-nav a { color: var(--muted); text-decoration: none; padding: 7px 11px; border-radius: 7px; }
+.workspace-nav a[aria-current=page] { background: var(--accent-soft); color: var(--accent); }
+.fs-main { max-width: 1400px; margin: auto; padding-top: 26px; }
+.fs-heading, .fs-section-title, .fs-context { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.fs-heading h2 { font-size: 22px; display: block; margin: 5px 0; }
+.fs-kicker { font-size: 11px; letter-spacing: 1.4px; color: var(--muted); margin: 0; }
+.fs-status, .fs-demo-badge { display: inline-block; padding: 4px 9px; background: #eef1f5; color: #596575; border-radius: 5px; font-size: 12px; }
+.fs-nav { display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+.fs-nav a { text-decoration: none; padding: 9px 13px; border-radius: 7px; color: var(--muted); }
+.fs-nav a[aria-current=page] { color: #fff; background: var(--accent); }
+.fs-panel { display: flex; flex-direction: column; gap: 16px; }
+.fs-panel h3 { font-size: 15px; }
+.fs-section-title h2, .fs-section-title h3 { margin: 0; }
+.fs-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.fs-stats .card { display: flex; flex-direction: column; gap: 9px; }
+.fs-stats span, .fs-stats small { color: var(--muted); }
+.fs-stats strong { font-size: 25px; font-weight: 500; }
+.fs-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; min-height: 150px; padding: 22px; margin-top: 14px; background: var(--fs-soft); border-radius: 7px; color: var(--muted); }
+.fs-empty strong { font-size: 14px; font-weight: 500; color: #596575; }
+.fs-empty p { max-width: 520px; font-size: 13px; margin: 8px 0 0; }
+.fs-block-map { min-height: 240px; }
+.fs-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 12px; }
+.fs-controls label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 13px; }
+.fs-controls input { max-width: 170px; }
+.filesystem-page input:disabled, .filesystem-page select:disabled, .filesystem-page textarea:disabled { background: #f3f5f7; color: var(--muted); cursor: not-allowed; }
+.fs-files-layout { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr); gap: 16px; }
+.fs-files-layout .fs-empty { min-height: 240px; }
+.fs-properties { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin: 20px 0; font-size: 13px; }
+.fs-properties dt { color: var(--muted); }
+.fs-properties dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.fs-index-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+.fs-index-grid div { border-left: 3px solid var(--line); padding-left: 13px; }
+.fs-index-grid h4 { margin: 0; font-size: 13px; font-weight: 500; }
+.fs-index-grid p { font-size: 13px; color: var(--muted); }
+.fs-two-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.fs-queue-ends { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; margin-top: 16px; }
+.fs-teaching { border-top: 3px solid #7b609d; }
+.fs-demo-badge { background: #f1edf7; color: #70528e; }
+.fs-teaching > p { font-size: 13px; color: var(--muted); }
+.fs-demo-sequence { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 13px; margin-top: 16px; }
+.fs-demo-sequence textarea { width: 100%; resize: vertical; }
+.fs-context p { margin: 3px 0; overflow-wrap: anywhere; }
+.fs-context-actions { display: flex; flex-wrap: wrap; gap: 14px; }
+.filesystem-page a:focus-visible, .workspace-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 900px) { .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .filesystem-page .topbar { flex-wrap: wrap; gap: 12px; } }
+@media (max-width: 600px) { .fs-main { padding: 18px 12px 35px; } .fs-heading h2 { font-size: 18px; } .fs-files-layout, .fs-two-columns, .fs-index-grid { grid-template-columns: 1fr; } .fs-nav { gap: 4px; } .fs-nav a { padding: 8px; } }

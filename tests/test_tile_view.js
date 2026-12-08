@@ -112,4 +112,6 @@ test('控制台接入：作业未完成时绘制真实结果，点击零号块�
   assert.equal(element('tilePreview').hidden, false);
   assert.match(element('tilePixelStatus').textContent, /已提交/);
   assert.ok(draws.some(call => call.id === 'tileAfter'));
+  assert.equal(element('tileStorageLink').hidden, false);
+  assert.equal(element('tileStorageLink').href, 'filesystem.html?job=12&tile=0#p2');
 });

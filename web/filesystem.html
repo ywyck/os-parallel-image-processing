@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filesystem · 并行图像处理系统</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="filesystem.css">
+</head>
+<body class="filesystem-page">
+<header class="topbar">
+  <div class="brand"><span class="logo" aria-hidden="true">▦</span><div><h1>Filesystem</h1><p>文件系统观测与教学</p></div></div>
+  <nav class="workspace-nav" aria-label="工作区"><a href="index.html">作业与调度</a><a href="filesystem.html" aria-current="page">Filesystem</a></nav>
+  <div class="session"><span id="fsSession" class="muted">正在检查登录状态…</span><a id="fsLogin" href="index.html">返回控制台登录</a></div>
+</header>
+<main class="fs-main">
+  <div class="fs-heading"><div><p class="fs-kicker">FILESYSTEM OBSERVABILITY</p><h2>从磁盘到文件，查看真实存储状态</h2><p class="hint">页面框架已就绪。底层观测接口接入前，不展示模拟磁盘数据。</p></div><span class="fs-status">观测数据待接入</span></div>
+  <nav class="fs-nav" aria-label="Filesystem 子页面">
+    <a href="#p1" data-fs-page="p1">P1 磁盘总览</a><a href="#p2" data-fs-page="p2">P2 文件与 inode</a>
+    <a href="#p3" data-fs-page="p3">P3 缓存监控</a><a href="#p4" data-fs-page="p4">P4 一致性与恢复</a>
+  </nav>
+  <section id="fsContext" class="card fs-context" aria-label="存储定位上下文" hidden>
+    <div><h2>存储定位</h2><p id="fsContextLabel"></p><p id="fsContextStatus" class="hint" role="status"></p></div>
+    <div class="fs-context-actions"><a id="fsBackToJob" href="index.html">返回作业与调度</a><a href="filesystem.html#p2">清除定位</a></div>
+  </section>
+  <section id="fs-p1" class="fs-panel" aria-labelledby="fs-p1-title">
+    <div class="fs-section-title"><h2 id="fs-p1-title">P1 · 磁盘总览</h2><span class="muted">快照：待接入</span></div>
+    <div class="fs-stats">
+      <div class="card"><span>磁盘容量</span><strong>—</strong><small>等待超级块信息</small></div>
+      <div class="card"><span>已用 / 总数据块</span><strong>— / —</strong><small>等待分配快照</small></div>
+      <div class="card"><span>空闲 inode</span><strong>—</strong><small>等待 inode 位图</small></div>
+      <div class="card"><span>块大小</span><strong>—</strong><small>等待布局信息</small></div>
+    </div>
+    <section class="card"><h3>磁盘布局</h3><div class="fs-empty"><strong>布局快照待接入</strong><p>接入后展示超级块、位图、inode 表与数据区的真实起止块号。</p></div></section>
+    <section class="card"><div class="fs-section-title"><h3>实时块分配图</h3><span class="fs-status">待接入</span></div>
+      <div class="fs-controls"><label>起始物理块<input type="number" min="0" placeholder="待加载" disabled></label><label>区间长度<input type="number" min="1" placeholder="待加载" disabled></label><button disabled>放大此区间</button></div>
+      <div class="fs-empty fs-block-map"><strong>尚无块分配数据</strong><p>加载后可选择区间、放大查看，并定位块所属文件。</p></div>
+      <p class="hint">区间选择将在真实块数与块号单位确定后启用。</p>
+    </section>
+  </section>
+  <section id="fs-p2" class="fs-panel" aria-labelledby="fs-p2-title" hidden>
+    <div class="fs-section-title"><h2 id="fs-p2-title">P2 · 文件与 inode</h2><span class="muted">文件映射：待接入</span></div>
+    <div class="fs-files-layout">
+      <section class="card"><h3>真实目录树</h3><div class="fs-empty"><strong>目录快照待接入</strong><p>尚未读取目录，不展示示例文件或推测路径。</p></div></section>
+      <section class="card"><h3>inode 属性</h3><dl class="fs-properties"><dt>选中文件</dt><dd>待选择</dd><dt>inode 编号</dt><dd>—</dd><dt>类型 / 大小</dt><dd>— / —</dd><dt>已分配物理块</dt><dd>—</dd></dl><p class="hint">作业与图块入口将通过真实映射接口定位文件。</p></section>
+    </div>
+    <section class="card"><h3>文件块索引</h3><div class="fs-index-grid"><div><h4>直接索引</h4><p>待加载</p></div><div><h4>一级间接索引</h4><p>待加载</p></div><div><h4>二级间接索引</h4><p>待加载</p></div></div></section>
+    <section class="card"><h3>逻辑地址转换与物理块定位</h3><div class="fs-controls"><label>文件字节偏移<input type="number" min="0" placeholder="请先选择文件" disabled></label><button disabled>转换地址</button><button disabled>在磁盘总览中定位</button></div><div class="fs-empty"><strong>等待文件与索引信息</strong><p>接入后显示逻辑块、索引路径、物理块号及块内偏移。</p></div></section>
+  </section>
+  <section id="fs-p3" class="fs-panel" aria-labelledby="fs-p3-title" hidden>
+    <div class="fs-section-title"><h2 id="fs-p3-title">P3 · 缓存监控</h2><span class="fs-status">真实系统 · 待接入</span></div>
+    <section class="card"><h3>真实 LRU 队列</h3><div class="fs-queue-ends"><span>最近使用端 MRU</span><span>最久未使用端 LRU</span></div><div class="fs-empty"><strong>等待缓存队列快照</strong><p>此处仅展示真实缓存状态。</p></div></section>
+    <div class="fs-two-columns"><section class="card"><h3>分类命中率</h3><div class="fs-empty"><strong>统计待接入</strong><p>分类口径、命中与访问次数由底层观测接口提供。</p></div></section><section class="card"><h3>后端读写统计</h3><dl class="fs-properties"><dt>后端读取</dt><dd>—</dd><dt>后端写入</dt><dd>—</dd><dt>统计起点</dt><dd>待接入</dd></dl></section></div>
+    <section class="card"><h3>命中率与读写趋势</h3><div class="fs-empty"><strong>等待连续观测样本</strong><p>采样时间和统计口径确定后启用趋势曲线。</p></div></section>
+    <section id="cacheDemo" class="card fs-teaching" aria-labelledby="cacheDemoTitle"><div class="fs-section-title"><h3 id="cacheDemoTitle">缓存算法教学实验台</h3><span class="fs-demo-badge">独立教学 · 非真实缓存</span></div><p>教学实验与系统监控分开，不修改真实缓存。</p><div class="fs-controls"><label>实验算法<select disabled><option>实验方案待确定</option></select></label><label>模拟容量<input type="number" min="1" placeholder="待确定" disabled></label></div><label class="fs-demo-sequence">访问序列<textarea rows="3" placeholder="实验输入格式与步骤将在教学方案确定后开放。" disabled></textarea></label><div class="fs-controls"><button disabled>执行一步</button><button disabled>重置实验</button></div><p id="cacheDemoStatus" class="hint" role="status">教学实验布局已预留，尚未生成模拟结果。</p></section>
+  </section>
+  <section id="fs-p4" class="fs-panel" aria-labelledby="fs-p4-title" hidden>
+    <div class="fs-section-title"><h2 id="fs-p4-title">P4 · 一致性与恢复</h2><span class="muted">检查状态：未获取</span></div>
+    <section class="card"><div class="fs-section-title"><h3>FSCK 检查报告</h3><div class="fs-controls"><button disabled>运行只读检查</button><button class="danger" disabled>执行修复</button></div></div><div class="fs-empty"><strong>尚无检查报告</strong><p>操作权限、并发约束与报告接口确定后启用检查与修复。</p></div></section>
+    <div class="fs-two-columns"><section class="card"><h3>修复前</h3><div class="fs-empty"><strong>无基线报告</strong><p>等待真实检查结果。</p></div></section><section class="card"><h3>修复后</h3><div class="fs-empty"><strong>无修复结果</strong><p>不会将“未检查”显示为“无错误”。</p></div></section></div>
+  </section>
+</main>
+<script src="cache-demo.js"></script>
+<script src="filesystem-view.js"></script>
+</body>
+</html>

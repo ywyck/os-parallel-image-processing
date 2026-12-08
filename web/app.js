@@ -253,9 +253,10 @@
         '<td>' + j.running + '</td>' +
         '<td>' + j.retries + '</td>' +
         '<td>' + fmtMs(j.turnaround_ms) + '</td>' +
+        '<td><a href="filesystem.html?job=' + j.id + '#p2">存储详情</a></td>' +
         '</tr>';
     });
-    if (!html) html = '<tr><td colspan="12" class="muted">暂无作业，先在上方提交一个吧。</td></tr>';
+    if (!html) html = '<tr><td colspan="13" class="muted">暂无作业，先在上方提交一个吧。</td></tr>';
     tb.innerHTML = html;
     $('jobCount').textContent = '（' + state.jobs.length + ' 个）';
 
@@ -483,7 +484,9 @@
   function renderTilePreview() {
     var t = selJobDetail && selJobDetail.tiles.find(function (tile) { return tile.idx === selTile; });
     $('tilePreview').hidden = !t;
+    $('tileStorageLink').hidden = !t || !t.committed || t.state !== 'done';
     if (!t) return;
+    if (t.committed && t.state === 'done') $('tileStorageLink').href = 'filesystem.html?job=' + selJob + '&tile=' + t.idx + '#p2';
     var before = $('tileBefore'), after = $('tileAfter');
     var scale = Math.min(240 / t.w, 160 / t.h, 2);
     before.width = after.width = Math.max(1, Math.round(t.w * scale));
@@ -562,6 +565,7 @@
   }
 
   $('jobTable').addEventListener('click', function (e) {
+    if (e.target.closest('a')) return;
     var tr = e.target.closest('tr[data-id]');
     if (!tr) return;
     selectJob(parseInt(tr.getAttribute('data-id'), 10));

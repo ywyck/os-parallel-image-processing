@@ -55,6 +55,12 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 4px; font-size: 12p
 .brand h1 { font-size: 16px; }
 .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
 .session { display: flex; align-items: center; gap: 10px; }
+.topbar { flex-wrap: wrap; gap: 12px; }
+.workspace-nav { display: flex; flex-wrap: wrap; gap: 8px; }
+.workspace-nav a { color: var(--muted); text-decoration: none; padding: 7px 11px; border-radius: 7px; }
+.workspace-nav a[aria-current=page] { background: var(--accent-soft); color: var(--accent); }
+.workspace-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#tileStorageLink { display: inline-block; margin-top: 8px; }
 
 /* ---------- 布局 ---------- */
 main { padding: 16px 20px 40px; display: flex; flex-direction: column; gap: 16px; }

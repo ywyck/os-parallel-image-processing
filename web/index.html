@@ -16,6 +16,7 @@
       <p>多进程 · 两级优先级调度 · 自建 inode 文件系统 · 故障恢复</p>
     </div>
   </div>
+  <nav class="workspace-nav" aria-label="工作区"><a href="index.html" aria-current="page">作业与调度</a><a href="filesystem.html">Filesystem</a></nav>
   <div class="session">
     <span id="whoami" class="muted">未登录</span>
     <button id="btnLogout" class="ghost" hidden>退出</button>
@@ -97,7 +98,7 @@
         <thead>
           <tr>
             <th>ID</th><th>属主</th><th>操作</th><th>优先级</th><th>状态</th>
-            <th>尺寸</th><th>图块</th><th>已提交</th><th>排队</th><th>运行</th><th>重试</th><th>周转</th>
+            <th>尺寸</th><th>图块</th><th>已提交</th><th>排队</th><th>运行</th><th>重试</th><th>周转</th><th>存储</th>
           </tr>
         </thead>
         <tbody></tbody>
@@ -137,6 +138,7 @@
       <div id="tilePreview" hidden>
         <div class="tile-crops"><div>输入<canvas id="tileBefore" width="160" height="120" aria-label="选中图块的输入像素"></canvas></div><div>结果<canvas id="tileAfter" width="160" height="120" aria-label="选中图块的已提交结果像素"></canvas></div></div>
         <p id="tilePixelStatus" class="hint"></p>
+        <a id="tileStorageLink" href="filesystem.html#p2" hidden>查看存储详情</a>
       </div>
       <div id="tileHistory" class="history empty">点击画布中的图块查看它的每一次尝试。</div>
     </div>
