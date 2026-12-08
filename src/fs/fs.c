@@ -812,7 +812,7 @@ out:
 /* ---------------- 挂载 / 卸载 ---------------- */
 
 static int read_entry(fs_inode_t *node, uint32_t idx, fs_dirent_t *de);
-static int valid_name(const fs_dirent_t *de);
+static int valid_dirent_name(const fs_dirent_t *de);
 static int internal_tmp(const char *name) {
     if (strlen(name) != 22 || strncmp(name, ".a", 2) || strcmp(name + 18, ".tmp")) return 0;
     for (unsigned i = 2; i < 18; ++i)
@@ -835,7 +835,7 @@ static int cleanup_tmp(uint32_t root, int *removed) {
             for (uint32_t j = 0; j < dir.size / FS_DIRENT_SIZE; ++j) {
                 fs_dirent_t de; rc = read_entry(&dir, j, &de); if (rc) break;
                 if (!de.ino) continue;
-                if (!valid_name(&de) || de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino)) { rc = -EIO; break; }
+                if (!valid_dirent_name(&de) || de.ino >= G.sb.inode_count || !bm_test(G.ibmap, de.ino)) { rc = -EIO; break; }
                 if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
                 if (!pass && !internal_tmp(de.name)) formal[de.ino] = 1;
                 if (pass && internal_tmp(de.name)) {
@@ -1955,7 +1955,7 @@ static int scan_block(chk_ctx_t *c, uint32_t block, unsigned depth) {
     return 0;
 }
 
-static int valid_name(const fs_dirent_t *de) {
+static int valid_dirent_name(const fs_dirent_t *de) {
     return memchr(de->name, 0, sizeof de->name) && de->name[0] && !strchr(de->name, '/');
 }
 
@@ -2020,7 +2020,7 @@ static int check_locked(int repair, char *report, size_t report_len) {
         for (uint32_t j = 0; j < nodes[i].size / FS_DIRENT_SIZE; ++j) {
             fs_dirent_t de; rc = read_entry(&nodes[i], j, &de); if (rc) goto out;
             if (!de.ino) continue;
-            if (!valid_name(&de)) { chk_error(&c, "invalid directory name", i); c.trusted = 0; continue; }
+            if (!valid_dirent_name(&de)) { chk_error(&c, "invalid directory name", i); c.trusted = 0; continue; }
             if (!strcmp(de.name, ".")) {
                 dot++; if (de.ino != i) { chk_error(&c, "wrong dot", i); c.trusted = 0; }
             } else if (!strcmp(de.name, "..")) {
@@ -2040,7 +2040,7 @@ static int check_locked(int repair, char *report, size_t report_len) {
         if (nodes[i].mode != FS_MODE_DIR) continue;
         for (uint32_t j = 0; j < nodes[i].size / FS_DIRENT_SIZE; ++j) {
             fs_dirent_t de; rc = read_entry(&nodes[i], j, &de); if (rc) goto out;
-            if (!de.ino || !valid_name(&de) || de.ino >= G.sb.inode_count || !nodes[de.ino].mode) continue;
+            if (!de.ino || !valid_dirent_name(&de) || de.ino >= G.sb.inode_count || !nodes[de.ino].mode) continue;
             if (!strcmp(de.name, ".")) continue;
             if (!strcmp(de.name, "..")) {
                 if (de.ino != parent[i]) { chk_error(&c, "wrong parent", i); c.trusted = 0; }
