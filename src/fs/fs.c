@@ -1537,8 +1537,9 @@ int fs_write_atomic(const char *path, const void *data, size_t len) {
     size_t done = 0;
     int rc = 0;
     while (done < len) {
+        errno = 0;
         ssize_t n = fs_write(f, (const uint8_t *)data + done, len - done);
-        if (n <= 0) { rc = n < 0 ? -errno : -EIO; break; }
+        if (n <= 0) { rc = errno ? -errno : -EIO; break; }
         done += (size_t)n;
     }
     if (fs_close(f) != 0 && !rc) rc = -errno;
