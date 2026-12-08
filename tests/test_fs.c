@@ -8,14 +8,20 @@
 #endif
 #include "common.h"
 #include "fs.h"
+#include "../src/fs/fs_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 static int  g_pass = 0, g_fail = 0;
 static char g_dir[512] = ".";
@@ -634,6 +640,299 @@ static void test_readdir(void) {
     CHECK(fs_unmount() == 0, "卸载失败");
 }
 
+/* ---------------- 14. 底层可靠性回归测试 ---------------- */
+
+#ifdef __linux__
+static int g_fsync_fail_after = -1;
+static int g_fsync_fail_errno = EIO;
+static int g_fsync_eintr_count = 0;
+
+int fsync(int fd) {
+    if (g_fsync_eintr_count > 0) {
+        g_fsync_eintr_count--;
+        errno = EINTR;
+        return -1;
+    }
+    if (g_fsync_fail_after == 0) {
+        errno = g_fsync_fail_errno;
+        return -1;
+    }
+    if (g_fsync_fail_after > 0) g_fsync_fail_after--;
+    return (int)syscall(SYS_fsync, fd);
+}
+#endif
+
+static int read_host_file(const char *path, void **out, size_t *out_len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int rc = -errno; close(fd); return rc; }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz ? sz : 1);
+    if (!buf) { close(fd); return -ENOMEM; }
+    size_t done = 0;
+    while (done < sz) {
+        ssize_t n = read(fd, buf + done, sz - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(buf); close(fd); return -EIO; }
+        done += (size_t)n;
+    }
+    close(fd);
+    *out = buf;
+    *out_len = sz;
+    return 0;
+}
+
+static int write_super_with_crc(const char *img, const fs_super_t *sb_in) {
+    fs_super_t sb = *sb_in;
+    sb.checksum = crc32_calc(&sb, offsetof(fs_super_t, checksum));
+    int fd = open(img, O_RDWR);
+    if (fd < 0) return -errno;
+    ssize_t w = pwrite(fd, &sb, sizeof sb, 0);
+    int err = (w != (ssize_t)sizeof sb) ? -EIO : 0;
+    close(fd);
+    return err;
+}
+
+static void test_mount_truncated(void) {
+    section("可靠性：截断或尺寸不匹配的镜像拒绝挂载");
+    char img[600];
+    img_path(img, sizeof img, "t_trunc.img");
+
+    CHECK(fs_format(img, 128, 16) == 0, "格式化失败");
+    CHECK(truncate(img, 100) == 0, "截断超级块失败");
+    CHECK(fs_mount(img) < 0, "超级块截断应拒绝挂载");
+    CHECK(fs_is_mounted() == 0, "失败后不应处于挂载状态");
+
+    CHECK(fs_format(img, 128, 16) == 0, "重新格式化失败");
+    CHECK(truncate(img, (off_t)(127u * FS_BLOCK_SIZE)) == 0, "截断尾部块失败");
+    CHECK(fs_mount(img) == -EINVAL, "缺少块时应拒绝挂载");
+    CHECK(fs_is_mounted() == 0, "失败后不应处于挂载状态");
+
+    CHECK(fs_format(img, 128, 16) == 0, "重新格式化失败");
+    CHECK(truncate(img, (off_t)(129u * FS_BLOCK_SIZE)) == 0, "扩展镜像失败");
+    CHECK(fs_mount(img) == -EINVAL, "尺寸超出声明容量应拒绝挂载");
+    CHECK(fs_is_mounted() == 0, "失败后不应处于挂载状态");
+}
+
+static void test_mount_bad_layout(void) {
+    section("可靠性：CRC 正确但布局非法的超级块拒绝挂载");
+    char img[600];
+    img_path(img, sizeof img, "t_bad_sb.img");
+    CHECK(fs_format(img, 128, 16) == 0, "格式化失败");
+
+    fs_super_t orig;
+    int fd = open(img, O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, &orig, sizeof orig, 0) == (ssize_t)sizeof orig, "读取原始超级块失败");
+    if (fd >= 0) close(fd);
+
+    /* 1. 区域重叠 */
+    fs_super_t bad = orig;
+    bad.block_bitmap_blk = bad.inode_bitmap_blk;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入重叠超级块失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "区域重叠应拒绝挂载");
+
+    /* 2. 数据区越界 */
+    bad = orig;
+    bad.data_blk = bad.total_blocks;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入越界超级块失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "data_blk 越界应拒绝挂载");
+
+    /* 3. inode 表容量不足 */
+    bad = orig;
+    bad.inode_table_blocks = 0;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入空 inode 表超级块失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "inode 表容量不足应拒绝挂载");
+
+    /* 4. inode 数量与位图/表容量不匹配 */
+    bad = orig;
+    bad.inode_count = 64000;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入过大 inode_count 失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "位图容量不匹配应拒绝挂载");
+
+    /* 5. 非法根 inode 编号 */
+    bad = orig;
+    bad.root_ino = 0;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入 root_ino=0 失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "root_ino=0 应拒绝挂载");
+    bad.root_ino = 2;
+    CHECK(write_super_with_crc(img, &bad) == 0, "写入 root_ino=2 失败");
+    CHECK(fs_mount(img) == -EINVAL && !fs_is_mounted(), "root_ino=2 应拒绝挂载");
+
+    /* 确认拒绝挂载期间未修改镜像上的超级块 */
+    fs_super_t after;
+    fd = open(img, O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, &after, sizeof after, 0) == (ssize_t)sizeof after, "回读超级块失败");
+    if (fd >= 0) close(fd);
+    CHECK(after.mount_count == orig.mount_count && after.clean == orig.clean,
+          "非法镜像挂载失败后不应修改镜像");
+}
+
+static void test_format_validation_and_preserve(void) {
+    section("可靠性：格式化参数预检查、溢出防护与保护已有镜像");
+    char img[600];
+    img_path(img, sizeof img, "t_preserve.img");
+
+    CHECK(fs_format(NULL, 128, 16) == -EINVAL, "NULL 路径应返回 EINVAL");
+    CHECK(fs_format(img, 63, 16) == -EINVAL, "总块数过小应返回 EINVAL");
+    CHECK(fs_format(img, 128, 7) == -EINVAL, "inode 数过小应返回 EINVAL");
+    CHECK(fs_format(img, 64, 2048) == -EINVAL, "元数据超出总块数应返回 EINVAL");
+    CHECK(fs_format(img, 1000, 0x02000000u) == -EINVAL, "32 位乘法溢出参数应返回 EINVAL");
+    CHECK(fs_format(img, 64, UINT32_MAX) == -EINVAL, "极端 inode_count 应返回 EINVAL");
+
+    /* 创建有效镜像并写入数据，后续非法格式化不得覆盖 */
+    CHECK(fs_format(img, 128, 16) == 0, "建立基线镜像失败");
+    CHECK(fs_mount(img) == 0, "挂载基线镜像失败");
+    const char *keep = "PRESERVED-CONTENT";
+    CHECK(fs_write_atomic("/keep.txt", keep, strlen(keep)) == 0, "写入基线文件失败");
+    CHECK(fs_unmount() == 0, "卸载基线镜像失败");
+
+    void *raw_before = NULL;
+    size_t sz_before = 0;
+    CHECK(read_host_file(img, &raw_before, &sz_before) == 0, "读取镜像快照失败");
+    uint32_t crc_before = crc32_calc(raw_before, sz_before);
+    free(raw_before);
+
+    CHECK(fs_format(img, 63, 16) == -EINVAL, "非法 total_blocks 应被拒绝");
+    CHECK(fs_format(img, 128, 7) == -EINVAL, "非法 inode_count 应被拒绝");
+    CHECK(fs_format(img, 64, 4096) == -EINVAL, "容量不足布局应被拒绝");
+    CHECK(fs_format(img, 1000, 0x02000000u) == -EINVAL, "溢出 inode_count 应被拒绝");
+
+    void *raw_after = NULL;
+    size_t sz_after = 0;
+    CHECK(read_host_file(img, &raw_after, &sz_after) == 0, "读取格式化后镜像失败");
+    uint32_t crc_after = crc32_calc(raw_after, sz_after);
+    free(raw_after);
+
+    CHECK(sz_after == sz_before && crc_after == crc_before,
+          "非法参数格式化不得截断或修改已有镜像");
+
+    CHECK(fs_mount(img) == 0, "重新挂载原镜像失败");
+    void *d = NULL;
+    size_t n = 0;
+    CHECK(fs_read_verified("/keep.txt", &d, &n) == 0 &&
+          n == strlen(keep) && memcmp(d, keep, n) == 0,
+          "原镜像文件内容应保持完整");
+    free(d);
+    CHECK(fs_unmount() == 0, "卸载失败");
+}
+
+static void test_premature_eof_read(void) {
+    section("可靠性：底层提前 EOF 不得报告读取成功");
+    char img[600];
+    img_path(img, sizeof img, "t_eof.img");
+    CHECK(fs_format(img, 128, 16) == 0, "格式化失败");
+    CHECK(fs_mount(img) == 0, "挂载失败");
+    CHECK(write_pattern("/eof.bin", 8192, 77) == 0, "写入测试文件失败");
+    CHECK(fs_unmount() == 0, "卸载失败");
+
+    /* 重新挂载以保证数据块不在缓存中 */
+    CHECK(fs_mount(img) == 0, "重挂载失败");
+    /* 128 块/16 inode: blk0=sb, blk1=ib, blk2=bb, blk3=it, blk4=root, blk5..=eof.bin */
+    CHECK(truncate(img, (off_t)(5u * FS_BLOCK_SIZE + 512u)) == 0, "模拟中途截断失败");
+
+    void *d = NULL;
+    size_t n = 0;
+    CHECK(fs_read_file("/eof.bin", &d, &n) == -EIO && d == NULL,
+          "缓存未命中遇到提前 EOF 应返回 -EIO");
+
+    CHECK(fs_cache_configure(0) == 0, "关闭缓存失败");
+    CHECK(fs_read_file("/eof.bin", &d, &n) == -EIO && d == NULL,
+          "无缓存遇到提前 EOF 应返回 -EIO");
+
+    CHECK(fs_unmount() == 0, "卸载失败");
+}
+
+static void test_fsync_failure(void) {
+    section("可靠性：模拟 fsync 失败与 EINTR 重试");
+#ifdef __linux__
+    char img[600], img2[600];
+    img_path(img, sizeof img, "t_fsync.img");
+    img_path(img2, sizeof img2, "t_fsync_fail.img");
+
+    /* 1. EINTR 重试应正常成功 */
+    g_fsync_eintr_count = 2;
+    CHECK(fs_format(img, 128, 16) == 0 && g_fsync_eintr_count == 0,
+          "fsync 遇 EINTR 应重试并成功");
+
+    /* 2. fs_format 同步失败不得返回成功 */
+    g_fsync_fail_errno = EIO;
+    g_fsync_fail_after = 0;
+    CHECK(fs_format(img2, 128, 16) == -EIO, "fs_format 同步失败应返回 -EIO");
+    g_fsync_fail_after = -1;
+
+    /* 3. fs_mount 同步失败应拒绝挂载并清理 */
+    g_fsync_fail_after = 0;
+    CHECK(fs_mount(img) == -EIO && !fs_is_mounted(), "fs_mount 同步失败应返回 -EIO 且未挂载");
+    g_fsync_fail_after = -1;
+
+    /* 4. fs_sync 同步失败应传播错误 */
+    CHECK(fs_mount(img) == 0, "挂载失败");
+    CHECK(fs_write_atomic("/good.bin", "GOOD", 4) == 0, "写入基线文件失败");
+    g_fsync_fail_after = 0;
+    CHECK(fs_sync() == -EIO, "fs_sync 同步失败应返回 -EIO");
+    g_fsync_fail_after = -1;
+
+    /* 5. fs_close / fs_write_atomic 同步失败不得发布残缺结果 */
+    g_fsync_fail_after = 0;
+    CHECK(fs_write_atomic("/good.bin", "BAD", 3) == -EIO, "fs_write_atomic 同步失败应返回 -EIO");
+    g_fsync_fail_after = -1;
+    CHECK(fs_exists("/good.bin.tmp") == 0, "失败后应清理临时文件");
+    void *d = NULL;
+    size_t n = 0;
+    CHECK(fs_read_verified("/good.bin", &d, &n) == 0 && n == 4 && memcmp(d, "GOOD", 4) == 0,
+          "提交同步失败不得覆盖原有效结果");
+    free(d);
+
+    /* 6. fs_unmount 在 clean=1 同步失败时应报错且尽力保持 clean=0 */
+    g_fsync_fail_after = 1; /* 第一次 sync(元数据+clean=0)成功，第二次 sync(clean=1)失败 */
+    CHECK(fs_unmount() == -EIO && !fs_is_mounted(), "fs_unmount 同步失败应返回 -EIO");
+    g_fsync_fail_after = -1;
+
+    fs_super_t sb;
+    int fd = open(img, O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, &sb, sizeof sb, 0) == (ssize_t)sizeof sb, "读取超级块失败");
+    if (fd >= 0) close(fd);
+    CHECK(sb.clean == 0, "clean=1 同步失败后应尽力回退 clean=0");
+
+    CHECK(fs_mount(img) == 0, "重挂载失败");
+    CHECK(fs_unmount() == 0, "正常卸载失败");
+#else
+    printf("  [SKIP] 非 Linux 环境，跳过 fsync 符号拦截测试\n");
+#endif
+}
+
+static void test_commit_incomplete_read(void) {
+    section("可靠性：提交期间读取不完整不得接纳残缺结果");
+    char img[600];
+    img_path(img, sizeof img, "t_commit_eof.img");
+    CHECK(fs_format(img, 128, 16) == 0, "格式化失败");
+    CHECK(fs_mount(img) == 0, "挂载失败");
+
+    fs_file_t *f = fs_open("/part.bin", FS_O_WRONLY | FS_O_CREAT | FS_O_COMMIT);
+    CHECK(f != NULL, "打开提交文件失败");
+    if (f) {
+        uint8_t buf[4096];
+        fill(buf, sizeof buf, 888);
+        CHECK(fs_write(f, buf, sizeof buf) == (ssize_t)sizeof buf, "写入失败");
+        CHECK(fs_cache_configure(0) == 0, "关闭缓存失败");
+        CHECK(truncate(img, (off_t)(5u * FS_BLOCK_SIZE + 256u)) == 0, "截断数据块失败");
+
+        errno = 0;
+        CHECK(fs_close(f) == -1 && errno == EIO, "提交读取失败时 fs_close 应返回 -1/EIO");
+    }
+
+    fs_stat_t st;
+    CHECK(fs_stat("/part.bin", &st) == 0 && st.commit_flag == 0,
+          "读取失败后不得设置 commit_flag=1");
+    void *d = NULL;
+    size_t n = 0;
+    CHECK(fs_read_verified("/part.bin", &d, &n) == -EIO && d == NULL,
+          "残缺提交结果不得被 fs_read_verified 接纳");
+
+    CHECK(fs_unmount() == 0, "卸载失败");
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -655,6 +954,12 @@ int main(int argc, char **argv) {
     test_concurrency();
     test_cache();
     test_readdir();
+    test_mount_truncated();
+    test_mount_bad_layout();
+    test_format_validation_and_preserve();
+    test_premature_eof_read();
+    test_fsync_failure();
+    test_commit_incomplete_read();
 
     printf("\n================ 汇总 ================\n");
     printf("通过 %d 项，失败 %d 项\n", g_pass, g_fail);

@@ -1,8 +1,6 @@
 /* fs_cache.c —— LRU 块缓存（选做扩展：同学 B）
  *
- * 策略：写穿透（write-through）。每次写都立即落盘，再更新缓存；
- * 释放块时主动失效缓存条目。因此缓存中的数据永远与磁盘一致，
- * 不存在"脏块丢失"的一致性风险，代价是写操作无法批量合并。
+ * 写穿透仅写入内核，持久化仍需要 fsync；失败写入使对应缓存失效。
  *
  * 统计口径：
  *   accesses = 读次数 + 写次数
@@ -58,10 +56,7 @@ static int raw_pread(uint32_t blk, void *buf) {
             if (errno == EINTR) continue;
             return -errno;
         }
-        if (n == 0) { /* 镜像比预期短：按零填充 */
-            memset((uint8_t *)buf + done, 0, FS_BLOCK_SIZE - done);
-            return 0;
-        }
+        if (n == 0) return -EIO;
         done += (size_t)n;
     }
     return 0;
@@ -198,8 +193,8 @@ int bc_read(uint32_t blk, void *buf) {
 int bc_write(uint32_t blk, const void *buf) {
     C.accesses++;
     C.writes++;
-    int rc = raw_pwrite(blk, buf); /* 写穿透：先落盘 */
-    if (rc) return rc;
+    int rc = raw_pwrite(blk, buf); /* 写穿透：先写入内核 */
+    if (rc) { bc_invalidate(blk); return rc; }
     if (C.capacity == 0) return 0;
 
     bc_entry_t *e = bc_lookup(blk);

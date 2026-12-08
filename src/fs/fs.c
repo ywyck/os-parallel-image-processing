@@ -586,30 +586,67 @@ static int sb_write(void) {
     return bc_write(0, &G.sb);
 }
 
+static int sync_fd(int fd) {
+    while (fsync(fd) != 0) {
+        int err = errno;
+        if (err != EINTR) return err ? -err : -EIO;
+    }
+    return 0;
+}
+
+/* All V1 regions are contiguous; widen before arithmetic. */
+static int layout(uint32_t blocks, uint32_t inodes, fs_super_t *s) {
+    uint64_t ib = ((uint64_t)inodes + 8 * BS - 1) / (8 * BS);
+    uint64_t bb = ((uint64_t)blocks + 8 * BS - 1) / (8 * BS);
+    uint64_t it = ((uint64_t)inodes * FS_INODE_SIZE + BS - 1) / BS;
+    uint64_t data = 1 + ib + bb + it;
+    uint64_t bytes = (uint64_t)blocks * BS;
+    if (blocks < 64 || inodes < 8 || data + 8 > blocks ||
+        (off_t)bytes < 0 || (uint64_t)(off_t)bytes != bytes) return -EINVAL;
+    s->inode_bitmap_blk = 1;
+    s->inode_bitmap_blocks = (uint32_t)ib;
+    s->block_bitmap_blk = (uint32_t)(1 + ib);
+    s->block_bitmap_blocks = (uint32_t)bb;
+    s->inode_table_blk = (uint32_t)(1 + ib + bb);
+    s->inode_table_blocks = (uint32_t)it;
+    s->data_blk = (uint32_t)data;
+    return 0;
+}
+
 /* ---------------- 格式化 ---------------- */
 
 int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count) {
     if (G.mounted) return -EBUSY;
     if (!image || total_blocks < 64 || inode_count < 8) return -EINVAL;
 
+    fs_super_t expected = {0};
+    if (layout(total_blocks, inode_count, &expected)) return -EINVAL;
+    uint32_t ibm_blocks = expected.inode_bitmap_blocks;
+    uint32_t bm_blocks = expected.block_bitmap_blocks;
+    uint32_t it_blocks = expected.inode_table_blocks;
+    uint32_t ibm_blk = expected.inode_bitmap_blk;
+    uint32_t bm_blk = expected.block_bitmap_blk;
+    uint32_t it_blk = expected.inode_table_blk;
+    uint32_t data_blk = expected.data_blk;
+    uint32_t ibmap_bytes = (uint32_t)(((uint64_t)inode_count + 7) / 8);
+    uint32_t bmap_bytes = (uint32_t)(((uint64_t)total_blocks + 7) / 8);
+    uint8_t *ibmap = (uint8_t *)calloc(1, ibmap_bytes);
+    uint8_t *bmap = (uint8_t *)calloc(1, bmap_bytes);
+    if (!ibmap || !bmap) {
+        free(ibmap); free(bmap);
+        return -ENOMEM;
+    }
     int fd = open(image, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -errno;
-    if (ftruncate(fd, (off_t)total_blocks * BS) != 0) {
+    if (fd < 0) {
         int rc = -errno;
-        close(fd);
+        free(ibmap); free(bmap);
         return rc;
     }
-
-    uint32_t ibm_blocks = (inode_count + 8 * BS - 1) / (8 * BS);
-    uint32_t bm_blocks = (total_blocks + 8 * BS - 1) / (8 * BS);
-    uint32_t it_blocks = (inode_count * FS_INODE_SIZE + BS - 1) / BS;
-    uint32_t ibm_blk = 1;
-    uint32_t bm_blk = ibm_blk + ibm_blocks;
-    uint32_t it_blk = bm_blk + bm_blocks;
-    uint32_t data_blk = it_blk + it_blocks;
-    if (data_blk + 8 > total_blocks) {
+    if (ftruncate(fd, (off_t)((uint64_t)total_blocks * BS)) != 0) {
+        int rc = -errno;
+        free(ibmap); free(bmap);
         close(fd);
-        return -EINVAL; /* 镜像太小 */
+        return rc;
     }
 
     LOCK();
@@ -632,17 +669,10 @@ int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count) {
     G.sb.last_mount_time = now_sec();
     G.sb.last_write_time = G.sb.last_mount_time;
 
-    G.ibmap_bytes = (inode_count + 7) / 8;
-    G.bmap_bytes = (total_blocks + 7) / 8;
-    G.ibmap = (uint8_t *)calloc(1, G.ibmap_bytes);
-    G.bmap = (uint8_t *)calloc(1, G.bmap_bytes);
-    if (!G.ibmap || !G.bmap) {
-        free(G.ibmap); free(G.bmap);
-        G.ibmap = G.bmap = NULL;
-        UNLOCK();
-        close(fd);
-        return -ENOMEM;
-    }
+    G.ibmap_bytes = ibmap_bytes;
+    G.bmap_bytes = bmap_bytes;
+    G.ibmap = ibmap;
+    G.bmap = bmap;
 
     G.fd = fd;
     bc_set_fd(fd);
@@ -694,7 +724,7 @@ int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count) {
     G.sb.free_blocks = total_blocks - data_blk - 1;
     G.sb.free_inodes = inode_count - 2;
     rc = sb_write();
-    if (!rc) fsync(fd);
+    if (!rc) rc = sync_fd(fd);
 
 out:
     bc_shutdown();
@@ -702,7 +732,7 @@ out:
     G.ibmap = G.bmap = NULL;
     G.fd = -1;
     UNLOCK();
-    close(fd);
+    if (close(fd) != 0 && !rc) rc = -errno;
     return rc;
 }
 
@@ -772,15 +802,33 @@ int fs_mount(const char *image) {
     int fd = open(image, O_RDWR);
     if (fd < 0) return -errno;
 
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int rc = -errno; close(fd); return rc; }
+    if (!S_ISREG(st.st_mode)) { close(fd); return -EINVAL; }
     fs_super_t sb;
-    ssize_t n = pread(fd, &sb, sizeof sb, 0);
-    if (n != (ssize_t)sizeof sb) { close(fd); return -EIO; }
+    size_t done = 0;
+    while (done < sizeof sb) {
+        ssize_t n = pread(fd, (char *)&sb + done, sizeof sb - done, (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { int rc = n < 0 ? -errno : -EIO; close(fd); return rc; }
+        done += (size_t)n;
+    }
     if (sb.magic != FS_MAGIC || sb.version != FS_VERSION || sb.block_size != BS) { close(fd); return -EINVAL; }
     if (sb.checksum != sb_checksum(&sb)) { close(fd); return -EIO; }
-    if (sb.data_blk >= sb.total_blocks || sb.inode_count < 8) { close(fd); return -EINVAL; }
+    fs_super_t expected = {0};
+    if (layout(sb.total_blocks, sb.inode_count, &expected) ||
+        st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)sb.total_blocks * BS ||
+        sb.root_ino != FS_ROOT_INO ||
+        sb.inode_bitmap_blk != expected.inode_bitmap_blk ||
+        sb.inode_bitmap_blocks != expected.inode_bitmap_blocks ||
+        sb.block_bitmap_blk != expected.block_bitmap_blk ||
+        sb.block_bitmap_blocks != expected.block_bitmap_blocks ||
+        sb.inode_table_blk != expected.inode_table_blk ||
+        sb.inode_table_blocks != expected.inode_table_blocks ||
+        sb.data_blk != expected.data_blk) { close(fd); return -EINVAL; }
 
-    uint32_t ibmap_bytes = (sb.inode_count + 7) / 8;
-    uint32_t bmap_bytes = (sb.total_blocks + 7) / 8;
+    uint32_t ibmap_bytes = (uint32_t)(((uint64_t)sb.inode_count + 7) / 8);
+    uint32_t bmap_bytes = (uint32_t)(((uint64_t)sb.total_blocks + 7) / 8);
     uint8_t *ibmap = (uint8_t *)malloc(ibmap_bytes);
     uint8_t *bmap = (uint8_t *)malloc(bmap_bytes);
     if (!ibmap || !bmap) { free(ibmap); free(bmap); close(fd); return -ENOMEM; }
@@ -847,6 +895,7 @@ int fs_mount(const char *image) {
     G.sb.last_mount_time = now_sec();
     str_copy(G.image, sizeof G.image, image);
     rc = sb_write();
+    if (!rc) rc = sync_fd(fd);
     if (rc) {
         bc_shutdown();
         free(G.ibmap); free(G.bmap);
@@ -856,7 +905,6 @@ int fs_mount(const char *image) {
         close(fd);
         return rc;
     }
-    fsync(fd);
     G.mounted = 1;
     UNLOCK();
     return 0;
@@ -867,14 +915,24 @@ int fs_unmount(void) {
     LOCK();
     int rc = bm_flush(G.ibmap, G.ibmap_bytes, G.sb.inode_bitmap_blk, G.sb.inode_bitmap_blocks);
     if (!rc) rc = bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
-    G.sb.clean = 1;
+    G.sb.clean = 0;
     G.sb.last_write_time = now_sec();
     if (!rc) rc = sb_write();
-    if (!rc) fsync(G.fd);
+    if (!rc) rc = sync_fd(G.fd);
+    if (!rc) {
+        G.sb.clean = 1;
+        rc = sb_write();
+        if (!rc) rc = sync_fd(G.fd);
+    }
+    if (rc) {
+        /* Best effort only: no guarantee under arbitrary crashes or I/O failures. */
+        G.sb.clean = 0;
+        if (!sb_write()) (void)sync_fd(G.fd);
+    }
     bc_shutdown();
     free(G.ibmap); free(G.bmap);
     G.ibmap = G.bmap = NULL;
-    close(G.fd);
+    if (close(G.fd) != 0 && !rc) rc = -errno;
     G.fd = -1;
     G.mounted = 0;
     UNLOCK();
@@ -888,7 +946,7 @@ int fs_sync(void) {
     if (!rc) rc = bm_flush(G.bmap, G.bmap_bytes, G.sb.block_bitmap_blk, G.sb.block_bitmap_blocks);
     G.sb.last_write_time = now_sec();
     if (!rc) rc = sb_write();
-    if (!rc) fsync(G.fd);
+    if (!rc) rc = sync_fd(G.fd);
     UNLOCK();
     return rc;
 }
@@ -1423,16 +1481,24 @@ int fs_close(fs_file_t *f) {
                 uint32_t off = 0;
                 while (off < node.size) {
                     ssize_t got = inode_read_data(&node, off, content + off, node.size - off);
-                    if (got <= 0) break;
+                    if (got <= 0) { rc = got < 0 ? (int)got : -EIO; break; }
                     off += (uint32_t)got;
                 }
-                crc = crc32_update(crc, content, off);
+                if (!rc && off != node.size) rc = -EIO;
+                if (!rc) crc = crc32_update(crc, content, off);
                 free(content);
-                node.checksum = crc ^ 0xFFFFFFFFu;
-                node.commit_flag = 1;
-                node.mtime = now_sec();
-                rc = inode_write(f->ino, &node);
-                if (!rc) fsync(G.fd);
+                if (!rc) {
+                    node.checksum = crc ^ 0xFFFFFFFFu;
+                    node.commit_flag = 1;
+                    node.mtime = now_sec();
+                    rc = inode_write(f->ino, &node);
+                    if (!rc) rc = sync_fd(G.fd);
+                    if (rc) {
+                        node.commit_flag = 0;
+                        node.checksum = 0;
+                        if (!inode_write(f->ino, &node)) (void)sync_fd(G.fd);
+                    }
+                }
             }
         }
     }
@@ -1472,7 +1538,7 @@ int fs_write_atomic(const char *path, const void *data, size_t len) {
     int rc = 0;
     while (done < len) {
         ssize_t n = fs_write(f, (const uint8_t *)data + done, len - done);
-        if (n <= 0) { rc = -errno; break; }
+        if (n <= 0) { rc = n < 0 ? -errno : -EIO; break; }
         done += (size_t)n;
     }
     if (fs_close(f) != 0 && !rc) rc = -errno;
