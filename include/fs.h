@@ -47,6 +47,12 @@ int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count);
 
 /** 挂载镜像；镜像必须已存在。 */
 int fs_mount(const char *image);
+/* Inspection mounts skip recovery and preserve disk evidence; unmount only closes. */
+int fs_mount_readonly(const char *image);
+int fs_mount_check(const char *image);
+/* Locked filesystem-level export, not an application-level snapshot.
+ * Returns negative errno; parent-directory sync failure may occur after publication. */
+int fs_export_image(const char *destination);
 
 /** 卸载：同步数据、标记干净关闭。 */
 int fs_unmount(void);
@@ -142,14 +148,20 @@ typedef struct {
     uint64_t accesses;  /* 访问总次数（读 + 写） */
     uint64_t hits;
     uint64_t misses;
-    uint64_t evictions;
-    uint64_t writes;    /* 写穿透次数 */
+    uint64_t evictions; /* Capacity-pressure and resize removals; excludes invalidation. */
+    uint64_t writes;    /* Write requests, including failures. */
+    uint64_t backend_reads, backend_writes; /* Block requests, not physical disk IO. */
+    uint64_t read_errors, write_errors;
+    /* Index 0=other, 1=metadata, 2=file data. Reads include failed requests. */
+    uint64_t class_reads[3], class_hits[3], class_misses[3];
 } fs_cache_stats_t;
 
 /** 配置缓存容量（块数）；0 表示关闭缓存。 */
 int  fs_cache_configure(uint32_t capacity_blocks);
 int  fs_cache_get_stats(fs_cache_stats_t *st);
 void fs_cache_reset_stats(void);
+/* Clear entries only; preserve capacity/statistics, no eviction counted. */
+int fs_cache_clear(void);
 
 /* ---------------- 一致性检查 ---------------- */
 
@@ -157,6 +169,8 @@ void fs_cache_reset_stats(void);
  * 检查镜像一致性：超级块、位图计数、inode 块引用、目录项有效性、孤儿块。
  * repair != 0 时修复可修复项（重算空闲计数、回收孤儿块、清理悬空目录项）。
  */
+/* Returns negative errno on execution failure, otherwise remaining error count.
+ * Repair rescans; ambiguous ownership and orphan inodes are retained. */
 int fs_check(int repair, char *report, size_t report_len);
 
 /** 把错误码转成可读字符串。 */

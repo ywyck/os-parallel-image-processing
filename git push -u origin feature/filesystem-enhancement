@@ -1,0 +1,33 @@
+name: Filesystem Linux CI
+
+on:
+  push:
+    branches:
+      - feature/filesystem-enhancement
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  filesystem-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Record environment
+        run: |
+          uname -a
+          gcc --version
+          make --version
+
+      - name: Build filesystem tests
+        run: make build/bin/test_fs
+
+      - name: Run filesystem tests
+        run: |
+          mkdir -p build/test_tmp
+          ./build/bin/test_fs build/test_tmp

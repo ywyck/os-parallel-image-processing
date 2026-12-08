@@ -11,14 +11,14 @@
 #include <string.h>
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
+    if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--repair"))) {
         fprintf(stderr, "用法: %s <镜像路径> [--repair]\n", argv[0]);
         return 2;
     }
     const char *image = argv[1];
     int repair = (argc > 2 && strcmp(argv[2], "--repair") == 0);
 
-    int rc = fs_mount(image);
+    int rc = repair ? fs_mount_check(image) : fs_mount_readonly(image);
     if (rc) {
         fprintf(stderr, "挂载失败: %s\n", fs_strerror(rc));
         return 1;
@@ -36,7 +36,11 @@ int main(int argc, char **argv) {
     int errors = fs_check(repair, report, sizeof report);
     printf("%s", report);
 
-    fs_unmount();
+    int unmount_error = fs_unmount();
+    if (errors < 0 || unmount_error) {
+        fprintf(stderr, "检查执行失败: %s\n", fs_strerror(errors < 0 ? errors : unmount_error));
+        return 1;
+    }
     if (errors > 0) {
         printf("\n结果: 发现 %d 个错误%s\n", errors, repair ? "（已尝试修复）" : "（可加 --repair 修复）");
         return 1;

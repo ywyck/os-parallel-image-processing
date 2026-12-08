@@ -1,0 +1,50 @@
+name: Filesystem Linux CI
+
+on:
+  push:
+    branches:
+      - feature/filesystem-enhancement
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  filesystem-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Record environment
+        run: |
+          uname -a
+          gcc --version
+          make --version
+
+      - name: Build filesystem and tools
+        run: |
+          make build/bin/test_fs \
+               build/bin/mkfs \
+               build/bin/fsck \
+               build/bin/bench_cache
+
+      - name: Run filesystem tests
+        run: |
+          mkdir -p build/test_tmp
+          build/bin/test_fs build/test_tmp
+
+      - name: Validate filesystem tools
+        run: bash tests/test_fs_tools.sh
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: filesystem-benchmark
+          path: |
+            build/test_tmp/cache.csv
+            **/cache-bench.log
+          if-no-files-found: warn
