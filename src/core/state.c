@@ -896,6 +896,122 @@ void srv_tile_history_json(uint32_t job_id, uint32_t tile_idx, buf_t *out) {
     pthread_mutex_unlock(&s->lock);
 }
 
+typedef struct {
+    job_t *job;
+    attempt_rec_t *attempt;
+    uint64_t rank;
+} timeline_entry_t;
+
+static int timeline_before(const timeline_entry_t *a, const timeline_entry_t *b) {
+    if (a->rank != b->rank) return a->rank < b->rank;
+    if (a->attempt->dispatch_ms != b->attempt->dispatch_ms)
+        return a->attempt->dispatch_ms < b->attempt->dispatch_ms;
+    if (a->job->id != b->job->id) return a->job->id < b->job->id;
+    if (a->attempt->tile_idx != b->attempt->tile_idx)
+        return a->attempt->tile_idx < b->attempt->tile_idx;
+    return a->attempt->attempt < b->attempt->attempt;
+}
+
+static int timeline_dispatch_order(const void *pa, const void *pb) {
+    const timeline_entry_t *a = pa, *b = pb;
+    uint64_t ta = a->attempt->dispatch_ms, tb = b->attempt->dispatch_ms;
+    if (ta != tb) return ta < tb ? -1 : 1;
+    return timeline_before(a, b) ? -1 : timeline_before(b, a) ? 1 : 0;
+}
+
+void srv_timeline_json(const char *user, int role, uint32_t job_id,
+                       uint64_t window_ms, int limit, buf_t *out) {
+    server_t *s = srv();
+    int auto_window = (window_ms == 0);
+    if (!auto_window && window_ms < 1000) window_ms = 1000;
+    if (window_ms > 300000) window_ms = 300000;
+    if (limit < 1) limit = 1;
+    if (limit > 1000) limit = 1000;
+    timeline_entry_t heap[1000];
+    int used = 0;
+    uint64_t total = 0;
+    pthread_mutex_lock(&s->lock);
+    uint64_t now = now_ms();
+    uint64_t since = now > window_ms ? now - window_ms : 0;
+    for (int i = 0; i < s->job_count; i++) {
+        job_t *j = s->jobs[i];
+        if ((job_id && j->id != job_id) || (role != ROLE_ADMIN && !str_eq(j->owner, user))) continue;
+        for (attempt_rec_t *a = j->attempts; a; a = a->next) {
+            if (a->dispatch_ms > now || (!auto_window && a->end_ms && a->end_ms < since)) continue;
+            total++;
+            /* 小顶堆保留最近结束的记录；运行中的记录始终优先保留。 */
+            timeline_entry_t entry = {j, a, a->end_ms ? a->end_ms : UINT64_MAX};
+            int k;
+            if (used < limit) {
+                k = used++;
+                heap[k] = entry;
+                while (k > 0) {
+                    int parent = (k - 1) / 2;
+                    if (!timeline_before(&heap[k], &heap[parent])) break;
+                    timeline_entry_t tmp = heap[k]; heap[k] = heap[parent]; heap[parent] = tmp;
+                    k = parent;
+                }
+                continue;
+            }
+            if (!timeline_before(&heap[0], &entry)) continue;
+            heap[0] = entry;
+            k = 0;
+            for (;;) {
+                int child = k * 2 + 1;
+                if (child >= used) break;
+                if (child + 1 < used && timeline_before(&heap[child + 1], &heap[child])) child++;
+                if (!timeline_before(&heap[child], &heap[k])) break;
+                timeline_entry_t tmp = heap[k]; heap[k] = heap[child]; heap[child] = tmp;
+                k = child;
+            }
+        }
+    }
+    qsort(heap, (size_t)used, sizeof heap[0], timeline_dispatch_order);
+    uint64_t range_end = now;
+    if (auto_window && used > 0) {
+        since = heap[0].attempt->dispatch_ms;
+        range_end = since;
+        for (int i = 0; i < used; i++) {
+            uint64_t end = heap[i].attempt->end_ms ? heap[i].attempt->end_ms : now;
+            if (end > range_end) range_end = end;
+        }
+        uint64_t pad = (range_end - since) / 20;
+        if (pad < 500) pad = 500;
+        since = since > pad ? since - pad : 0;
+        range_end += pad;
+    } else if (auto_window) since = now > 60000 ? now - 60000 : 0;
+    buf_printf(out, "{\"now_ms\": %llu, \"since_ms\": %llu, \"start_ms\": %llu, "
+                    "\"range_end_ms\": %llu, \"window_ms\": %llu, \"total\": %llu, \"truncated\": %s, \"attempts\": [",
+               (unsigned long long)now, (unsigned long long)since,
+               (unsigned long long)s->start_ms, (unsigned long long)range_end, (unsigned long long)window_ms,
+               (unsigned long long)total, total > (uint64_t)used ? "true" : "false");
+    for (int i = 0; i < used; i++) {
+        attempt_rec_t *a = heap[i].attempt;
+        if (i) buf_append_str(out, ",");
+        buf_printf(out, "{\"job_id\": %u, \"tile_idx\": %u, \"attempt\": %u, \"slot\": %d, "
+                        "\"pid\": %d, \"priority\": %d, \"dispatch_ms\": %llu, \"end_ms\": %llu, "
+                        "\"status\": ",
+                   heap[i].job->id, a->tile_idx, a->attempt, a->slot, a->pid, heap[i].job->priority,
+                   (unsigned long long)a->dispatch_ms, (unsigned long long)a->end_ms);
+        json_str(out, srv_attempt_name(a->status));
+        buf_append_str(out, ", \"reason\": "); json_str(out, a->reason); buf_append_str(out, "}");
+    }
+    buf_append_str(out, "], \"workers\": [");
+    int first = 1;
+    for (int i = 0; i < s->worker_count; i++) {
+        srv_worker_t *w = &s->workers[i];
+        job_t *j = srv_find_job(w->job_id);
+        if (job_id && (!j || j->id != job_id)) continue;
+        if (role != ROLE_ADMIN && (!j || !str_eq(j->owner, user))) continue;
+        if (!first) buf_append_str(out, ",");
+        first = 0;
+        buf_printf(out, "{\"slot\": %d, \"pid\": %d, \"state\": \"%s\"}",
+                   w->slot, w->pid, srv_worker_state_name(w->state));
+    }
+    buf_append_str(out, "]}\n");
+    pthread_mutex_unlock(&s->lock);
+}
+
 void srv_events_json(uint64_t since_seq, buf_t *out) {
     server_t *s = srv();
     buf_append_str(out, "{\n  \"events\": [");

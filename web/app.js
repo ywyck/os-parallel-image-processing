@@ -23,6 +23,8 @@
   var viewRevision = 0, detailRequest = 0, historyRequest = 0;
   var imageLoading = false, imageError = false;
   var drawPending = false;
+  var timelineSnapshot = null, timelineSelected = '', timelineRevision = 0;
+  var timelineBusy = false, timelineOptions = '';
   var tileLoader = TileView.createTileLoader(api, function (tile, pixels) {
     var cv = document.createElement('canvas');
     cv.width = pixels.width; cv.height = pixels.height;
@@ -77,6 +79,7 @@
 
   function logout() {
     resetCanvasView();
+    resetTimeline();
     state = null; events = []; lastSeq = 0; selJob = null; selTile = null; selJobDetail = null;
     token = '';
     me = { user: '', role: '' };
@@ -119,6 +122,7 @@
       if (session !== token) return;
       if (state && state.start_ms !== s.start_ms) {
         resetCanvasView(); selJobDetail = null; selTile = null;
+        resetTimeline();
         lastSeq = 0; events = [];
       }
       state = s;
@@ -128,6 +132,7 @@
       if (session !== token) return;
       if (e && e.events && e.events.length) {
         if (e.events.some(function (event) { return event.type === 'RESTORE_DONE'; }) && selJob !== null) {
+          resetTimeline();
           selectJob(selJob);
         }
         events = events.concat(e.events);
@@ -136,6 +141,7 @@
         renderEvents();
       }
       if (selJob !== null) refreshJobDetail();
+      refreshTimeline();
     }).catch(function () { /* 网络抖动时忽略，下一轮重试 */ });
   }
 
@@ -156,6 +162,76 @@
   function badge(text, cls) {
     return '<span class="badge ' + cls + '">' + text + '</span>';
   }
+
+  /* ---------------- 真实进程时间线 ---------------- */
+
+  function resetTimeline() {
+    timelineRevision++; timelineBusy = false; timelineSnapshot = null;
+    timelineSelected = ''; timelineOptions = '';
+    $('timelineChart').innerHTML = '';
+    $('timelineAttempt').innerHTML = '<option value="">请选择执行区间</option>';
+    $('timelineDetail').textContent = '点击执行区间查看起止时间。';
+    $('timelineSummary').textContent = '';
+    $('timelineStatus').textContent = '正在等待执行记录…';
+  }
+
+  function refreshTimeline() {
+    if (!token || timelineBusy) return;
+    if ($('timelineJobOnly').checked && selJob === null) {
+      $('timelineStatus').textContent = '请先选择一个作业。'; return;
+    }
+    var revision = timelineRevision, session = token;
+    var path = '/api/timeline?window_ms=' + $('timelineWindow').value + '&limit=800';
+    if ($('timelineJobOnly').checked) path += '&job=' + selJob;
+    timelineBusy = true;
+    apiJSON(path).then(function (snapshot) {
+      if (session !== token || revision !== timelineRevision) return;
+      if (snapshot.error) throw new Error(snapshot.error);
+      // 接口返回真实起止时间，执行中的条形只延伸到服务端本次快照时间。
+      timelineSnapshot = snapshot;
+      renderTimeline();
+    }).catch(function () {
+      if (session === token && revision === timelineRevision) {
+        $('timelineStatus').textContent = '时间线更新失败，保留上次快照，下一轮自动重试。';
+      }
+    }).finally(function () { if (revision === timelineRevision) timelineBusy = false; });
+  }
+
+  function selectTimelineAttempt(a) {
+    timelineSelected = TimelineView.key(a);
+    if (selJob !== a.job_id) selectJob(a.job_id);
+    selTile = a.tile_idx;
+    drawCanvas(); loadTileHistory(); renderTimeline();
+  }
+
+  function renderTimeline() {
+    if (!timelineSnapshot) return;
+    var m = TimelineView.render($('timelineChart'), timelineSnapshot, timelineSelected, selectTimelineAttempt);
+    TimelineView.describe($('timelineDetail'), timelineSnapshot, timelineSelected, selectTimelineAttempt);
+    $('timelineSummary').textContent = '本次服务运行 · ' + m.rows.length + ' 个 PID · ' + m.attempts.length + ' 次尝试';
+    $('timelineStatus').textContent = '服务端快照 ' + fmtTime(m.now) + ' · 横轴为真实时间，空白为无执行记录。' +
+      (timelineSnapshot.truncated ? '记录较多，仅显示最近 800 次（含在途尝试），请缩短时间窗或只看选中作业。' : '') +
+      '区间包含结果校验及提交时间。';
+    var options = '<option value="">请选择执行区间</option>';
+    m.attempts.forEach(function (a) {
+      options += '<option value="' + TimelineView.key(a) + '">J' + a.job_id + ' / T' + a.tile_idx +
+        ' / a' + a.attempt + ' · PID ' + a.pid + ' · ' + esc(a.status) + '</option>';
+    });
+    if (timelineOptions !== options && document.activeElement.id !== 'timelineAttempt') {
+      $('timelineAttempt').innerHTML = options; timelineOptions = options;
+    }
+    $('timelineAttempt').value = timelineSelected;
+  }
+
+  ['timelineWindow', 'timelineJobOnly'].forEach(function (id) {
+    $(id).addEventListener('change', function () { resetTimeline(); refreshTimeline(); });
+  });
+  $('timelineAttempt').addEventListener('change', function () {
+    if (!timelineSnapshot) return;
+    var k = $('timelineAttempt').value;
+    var a = timelineSnapshot.attempts.find(function (item) { return TimelineView.key(item) === k; });
+    if (a) selectTimelineAttempt(a);
+  });
 
   function renderState() {
     if (!state) return;
@@ -468,6 +544,7 @@
   /* 选中一个作业：重置图块选择与底图缓存，清空历史面板，拉取详情并重绘画布。
      供「点击作业行」和「自动选中最新作业」共用。 */
   function selectJob(id) {
+    if ($('timelineJobOnly').checked && selJob !== id) resetTimeline();
     resetCanvasView();
     selJob = id;
     selTile = null; selJobDetail = null;

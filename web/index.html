@@ -156,6 +156,19 @@
     </div>
   </section>
 
+  <section class="card" aria-labelledby="timelineTitle">
+    <h2 id="timelineTitle">进程执行时间线 <span id="timelineSummary" class="muted"></span></h2>
+    <div class="canvasbar">
+      <label>时间窗 <select id="timelineWindow"><option value="0" selected>最近记录 · 自适应</option><option value="15000">最近 15 秒</option><option value="60000">最近 1 分钟</option><option value="300000">最近 5 分钟</option></select></label>
+      <label><input id="timelineJobOnly" type="checkbox">只看选中作业</label>
+      <span class="timeline-legend"><i class="normal"></i>普通 <i class="high"></i>高优先级 <i class="executing"></i>执行中 <i class="failed"></i>退出/失败 · a2 起为重试</span>
+    </div>
+    <p id="timelineStatus" class="hint" role="status">正在等待执行记录…</p>
+    <div id="timelineChart"></div>
+    <div class="formline timeline-picker"><label>执行记录 <select id="timelineAttempt" aria-label="选择时间线执行记录"><option value="">请选择执行区间</option></select></label></div>
+    <div id="timelineDetail" class="timeline-detail" aria-live="polite">点击执行区间查看起止时间。</div>
+  </section>
+
   <!-- 事件流 + 存储 -->
   <section class="row">
     <div class="card grow2">
@@ -173,6 +186,7 @@
 </main>
 
 <script src="tile-view.js"></script>
+<script src="timeline-view.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

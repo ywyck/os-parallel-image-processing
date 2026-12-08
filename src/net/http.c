@@ -9,6 +9,7 @@
  *   GET  /api/tile?job=N&idx=K         图块已提交像素（原始字节，响应头给出宽高与通道数）
  *   GET  /api/image?job=N&which=0|1    输入图 / 结果图（BMP）
  *   GET  /api/events?since=N           增量事件流
+ *   GET  /api/timeline?window_ms=&job=&limit=  进程时间线（按账号隔离，job 可选）
  *   GET  /api/metrics                  指标
  *   POST /api/submit?op=&priority=     请求体即图像文件字节
  *   POST /api/admin?cmd=...            管理操作（需管理员）
@@ -253,6 +254,19 @@ static void route(int fd, req_t *r, const uint8_t *body, size_t body_len) {
     if (str_eq(r->path, "/api/state")) {
         srv_state_json(&b);
         send_json(fd, 200, "OK", &b);
+    } else if (str_eq(r->path, "/api/timeline")) {
+        uint32_t id = (uint32_t)qget_int(r, "job", 0);
+        int rc = id ? srv_job_access(id, user, role) : 0;
+        if (rc != 0) {
+            send_err(fd, rc == -EACCES ? 403 : 404, rc == -EACCES ? "Forbidden" : "Not Found",
+                     rc == -EACCES ? "无权访问他人作业" : "作业不存在");
+        } else {
+            long window = qget_int(r, "window_ms", 0);
+            long limit = qget_int(r, "limit", 800);
+            srv_timeline_json(user, role, id, (uint64_t)(window < 0 ? 1000 : window),
+                              (int)(limit < 1 ? 1 : limit > 1000 ? 1000 : limit), &b);
+            send_json(fd, 200, "OK", &b);
+        }
     } else if (str_eq(r->path, "/api/metrics")) {
         srv_metrics_json(&b);
         send_json(fd, 200, "OK", &b);

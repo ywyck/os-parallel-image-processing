@@ -32,12 +32,15 @@ BINS  := server client $(TOOLS)
 
 UNIT_TESTS := test_fs test_image test_ipc
 
-.PHONY: all clean test e2e unit dirs web-test
+.PHONY: all clean test e2e unit dirs web-test timeline-test
 
 all: dirs $(LIB) $(addprefix $(BIN)/,$(BINS)) $(addprefix $(BIN)/,$(UNIT_TESTS))
 
 web-test:
-	node --test tests/test_tile_view.js
+	node --test tests/test_tile_view.js tests/test_timeline_view.js
+
+timeline-test: all
+	node tests/check_timeline.js
 
 dirs:
 	@mkdir -p $(OBJ) $(BIN)
