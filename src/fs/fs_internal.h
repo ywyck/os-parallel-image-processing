@@ -62,6 +62,10 @@ typedef char fs_assert_super_size[(sizeof(fs_super_t) == FS_BLOCK_SIZE) ? 1 : -1
 void bc_set_fd(int fd);
 int  bc_init(uint32_t capacity);
 void bc_shutdown(void);
+enum { BC_OTHER, BC_METADATA, BC_DATA };
+int bc_read_kind(uint32_t blk, void *buf, unsigned kind);
+/* Read-only internal diagnostic; returns total cached entries, copies MRU first. */
+size_t bc_order(uint32_t *blocks, size_t capacity);
 int  bc_read(uint32_t blk, void *buf);
 int  bc_write(uint32_t blk, const void *buf);
 void bc_invalidate(uint32_t blk);
