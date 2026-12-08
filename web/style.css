@@ -227,3 +227,10 @@ tbody tr.sel { background: var(--accent-soft); }
 @media (max-width: 900px) {
   .row { flex-direction: column; }
 }
+
+.queue-next { margin-bottom: 8px; }
+.queue-scroll { max-height: 290px; overflow: auto; }
+.queue-table { width: 100%; font-size: 12px; }
+.queue-table th { position: sticky; top: 0; background: var(--panel, #fff); z-index: 1; }
+.queue-first { background: #eaf4ff; }
+.queue-table button { white-space: nowrap; }

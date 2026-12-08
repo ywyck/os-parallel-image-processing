@@ -299,18 +299,29 @@ static void q_unlink(qentry_t *e) {
     s->qlen--;
 }
 
+/* Shared by dispatch and the queue snapshot: priority first, FIFO on ties. */
+static int q_before(const qentry_t *a, const qentry_t *b, int policy) {
+    if (policy != POLICY_FIFO && a->priority != b->priority)
+        return a->priority > b->priority;
+    return a->seq < b->seq;
+}
+
+static int q_order_priority(const void *a, const void *b) {
+    const qentry_t *x = *(const qentry_t * const *)a, *y = *(const qentry_t * const *)b;
+    return q_before(x, y, POLICY_PRIORITY) ? -1 : q_before(y, x, POLICY_PRIORITY) ? 1 : 0;
+}
+
+static int q_order_fifo(const void *a, const void *b) {
+    const qentry_t *x = *(const qentry_t * const *)a, *y = *(const qentry_t * const *)b;
+    return q_before(x, y, POLICY_FIFO) ? -1 : q_before(y, x, POLICY_FIFO) ? 1 : 0;
+}
+
 qentry_t *q_pop_best(void) {
     server_t *s = srv();
     if (!s->qhead) return NULL;
     qentry_t *best = s->qhead;
     for (qentry_t *e = s->qhead->next; e; e = e->next) {
-        if (s->policy == POLICY_FIFO) {
-            if (e->seq < best->seq) best = e;
-        } else {
-            if (e->priority > best->priority ||
-                (e->priority == best->priority && e->seq < best->seq))
-                best = e;
-        }
+        if (q_before(e, best, s->policy)) best = e;
     }
     q_unlink(best);
     return best;
@@ -749,6 +760,41 @@ void srv_metrics_json(buf_t *out) {
     pthread_mutex_unlock(&s->lock);
 }
 
+/* Caller holds s->lock. Never publish another user's queue entries. */
+static void queue_json_locked(const char *user, int role, buf_t *out) {
+    server_t *s = srv();
+    qentry_t **entries = s->qlen ? malloc((size_t)s->qlen * sizeof *entries) : NULL;
+    int count = 0, visible = 0;
+    if (entries) {
+        for (qentry_t *e = s->qhead; e; e = e->next) {
+            job_t *j = srv_find_job(e->job_id);
+            if (!j || e->tile_idx >= (uint32_t)j->total || j->state == JOB_FAILED ||
+                j->state == JOB_COMPLETED || j->tiles[e->tile_idx].state != TILE_QUEUED ||
+                j->tiles[e->tile_idx].committed) continue;
+            entries[count++] = e;
+        }
+        qsort(entries, (size_t)count, sizeof *entries,
+              s->policy == POLICY_FIFO ? q_order_fifo : q_order_priority);
+    }
+    int hidden_next = count && !job_visible_locked(entries[0]->job_id, user, role);
+    buf_printf(out, "  \"queue\": {\"len\": %d, \"high\": %d, \"normal\": %d, "
+                    "\"available\": %s, \"next_hidden\": %s, \"items\": [",
+               s->qlen, q_count_priority(1), q_count_priority(0),
+               s->qlen && !entries ? "false" : "true", hidden_next ? "true" : "false");
+    for (int i = 0; i < count; i++) {
+        qentry_t *e = entries[i];
+        if (!job_visible_locked(e->job_id, user, role)) continue;
+        job_t *j = srv_find_job(e->job_id);
+        if (visible++) buf_append_str(out, ",");
+        buf_printf(out, "{\"job_id\": %u, \"tile_idx\": %u, \"priority\": %d, "
+                        "\"enqueue_seq\": %llu, \"enqueue_ms\": %llu, \"next\": %s}",
+                   e->job_id, e->tile_idx, e->priority, (unsigned long long)e->seq,
+                   (unsigned long long)j->tiles[e->tile_idx].enqueue_ms, i == 0 ? "true" : "false");
+    }
+    buf_printf(out, "], \"visible_len\": %d},\n", visible);
+    free(entries);
+}
+
 void srv_state_json(const char *user, int role, buf_t *out) {
     server_t *s = srv();
     uint64_t now = now_ms();
@@ -770,8 +816,7 @@ void srv_state_json(const char *user, int role, buf_t *out) {
     buf_printf(out, "  \"max_retries\": %d,\n", s->cfg.max_retries);
     buf_printf(out, "  \"task_timeout_ms\": %d,\n", s->cfg.task_timeout_ms);
     buf_printf(out, "  \"heartbeat_timeout_ms\": %d,\n", s->cfg.heartbeat_timeout_ms);
-    buf_printf(out, "  \"queue\": {\"len\": %d, \"high\": %d, \"normal\": %d},\n", s->qlen,
-               q_count_priority(1), q_count_priority(0));
+    queue_json_locked(user, role, out);
 
     buf_append_str(out, "  \"workers\": [");
     for (int i = 0; i < s->worker_count; i++) {

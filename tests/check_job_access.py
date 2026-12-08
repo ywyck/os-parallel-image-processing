@@ -75,12 +75,27 @@ with tempfile.TemporaryDirectory(prefix='job-access-') as work:
             # Bob initially has no jobs; global LOGIN messages must stay private.
             assert http('/api/state', tokens['bob'])[1]['jobs'] == []
             assert http('/api/events', tokens['bob'])[1]['events'] == []
+            assert http('/api/admin?cmd=pause', tokens['admin'], b'')[0] == 200
             image = b'P6\n128 128\n255\n' + bytes([90, 100, 110]) * (128 * 128)
             ids = {}
             for user in ('alice', 'bob'):
-                status, result = http('/api/submit?op=invert', tokens[user], image)
+                status, result = http('/api/submit?op=invert&priority=' + ('1' if user == 'bob' else '0'), tokens[user], image)
                 assert status == 200
                 ids[user] = result['job_id']
+            priority_queue = http('/api/state', tokens['admin'])[1]['queue']
+            entries = priority_queue['items']
+            assert len(entries) == 8
+            assert [e['job_id'] for e in entries] == [ids['bob']] * 4 + [ids['alice']] * 4
+            assert entries[0]['next'] and sum(e['next'] for e in entries) == 1
+            assert [e['enqueue_seq'] for e in entries[:4]] == sorted(e['enqueue_seq'] for e in entries[:4])
+            mine = http('/api/state', tokens['alice'])[1]['queue']
+            assert mine['next_hidden'] and not any(e['next'] for e in mine['items'])
+            assert {e['job_id'] for e in mine['items']} == {ids['alice']}
+            assert http('/api/admin?cmd=set_policy&policy=fifo', tokens['admin'], b'')[0] == 200
+            fifo = http('/api/state', tokens['admin'])[1]['queue']['items']
+            assert [e['enqueue_seq'] for e in fifo] == sorted(e['enqueue_seq'] for e in fifo)
+            assert fifo[0]['job_id'] == ids['alice']
+            assert http('/api/admin?cmd=set_policy&policy=priority', tokens['admin'], b'')[0] == 200
             for user in ('alice', 'bob', 'admin'):
                 visible = list(ids.values()) if user == 'admin' else [ids[user]]
                 state = http('/api/state', tokens[user])[1]
@@ -97,6 +112,8 @@ with tempfile.TemporaryDirectory(prefix='job-access-') as work:
                     reply, data = tcp(sock, 13)
                     assert reply == 14
                     tcp_state = json.loads(data)
+                    expected = entries if user == 'admin' else [e for e in entries if e['job_id'] == ids[user]]
+                    assert tcp_state['queue']['items'] == expected
                     reply, data = tcp(sock, 15, 'since=0\n\n')
                     assert reply == 16
                     tcp_events = json.loads(data)
@@ -111,6 +128,27 @@ with tempfile.TemporaryDirectory(prefix='job-access-') as work:
             http('/api/login?user=bob&pass=bob123')
             after = http(f'/api/events?since={before}', tokens['alice'])[1]
             assert after['last_seq'] > before
+            assert http('/api/admin?cmd=resume', tokens['admin'], b'')[0] == 200
+            for _ in range(100):
+                timeline = http('/api/timeline', tokens['admin'])[1]['attempts']
+                if len(timeline) >= 2:
+                    break
+                time.sleep(.05)
+            assert len(timeline) == 2 and all(a['job_id'] == ids['bob'] for a in timeline)
+            # Wait until ordinary tiles run, then submit new high-priority work.
+            for _ in range(150):
+                timeline = http('/api/timeline', tokens['admin'])[1]['attempts']
+                ordinary = [a for a in timeline if a['job_id'] == ids['alice'] and a['status'] == 'running']
+                if len(ordinary) == 2:
+                    break
+                time.sleep(.02)
+            assert len(ordinary) == 2
+            initial = [(a['job_id'], a['tile_idx'], a['attempt'], a['pid']) for a in ordinary]
+            http('/api/submit?op=invert&priority=1', tokens['bob'], image)
+            running = http('/api/timeline', tokens['admin'])[1]['attempts']
+            assert all(any((a['job_id'], a['tile_idx'], a['attempt'], a['pid']) == key and
+                           a['status'] == 'running' for a in running) for key in initial)
+            print('PASS: ordered priority/FIFO queues, next item, queue privacy, actual dispatch, non-preemption')
             print('PASS: HTTP and TCP job summaries, worker references, events, admin access, empty account, cursor progression')
         finally:
             if launcher:

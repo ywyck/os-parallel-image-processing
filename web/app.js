@@ -197,6 +197,14 @@
     }).finally(function () { if (revision === timelineRevision) timelineBusy = false; });
   }
 
+  $('queueOrder').addEventListener('click', function (event) {
+    var button = event.target.closest('[data-queue-job]');
+    if (!button) return;
+    selectJob(Number(button.getAttribute('data-queue-job')));
+    selTile = Number(button.getAttribute('data-queue-tile'));
+    drawCanvas(); loadTileHistory();
+  });
+
   function selectTimelineAttempt(a) {
     timelineSelected = TimelineView.key(a);
     if (selJob !== a.job_id) selectJob(a.job_id);
@@ -305,6 +313,8 @@
       '<span>策略 <b>' + esc(state.policy) + '</b></span>' +
       '<span>调度 <b>' + (state.paused ? '已暂停' : '运行中') + '</b></span>' +
       '</div>';
+
+    $('queueOrder').innerHTML = QueueView.html(state, me.role === 'admin');
 
     /* 指标 */
     var m = state.metrics;
