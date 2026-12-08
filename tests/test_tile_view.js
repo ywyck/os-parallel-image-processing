@@ -58,7 +58,7 @@ test('拒绝响应尺寸不匹配及截断负载，不能当作已显示结果',
   broken.update(1, [tile(0)]); await flush(); assert.equal(changed, 0);
 });
 
-test('控制台接入：作业未完成时绘制真实结果，点击零号块显示局部对照', async () => {
+test('控制台接入：实时像素及历史轮询、结束时间、慢请求和切换隔离', async () => {
   const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
   const elements = new Map(), draws = [];
   function element(id) {
@@ -80,24 +80,40 @@ test('控制台接入：作业未完成时绘制真实结果，点击零号块�
   const job = { id: 12, owner: 'alice', op: 'gray', state: 'running', w: 2, h: 1, total: 2, committed: 1 };
   const detail = { job, tiles: [tile(0), { ...tile(1), x: 1, y: 0, state: 'running', committed: 0 }] };
   detail.tiles[0].x = 0; detail.tiles[0].y = 0;
+  let poll, historyCalls = 0, eventFailure = false, historyFailure = false, deferHistory = false;
+  const pendingHistory = [];
+  let attempts = [];
   let stored = { oslab_token: 'test', oslab_user: 'alice', oslab_role: 'user' };
   const context = {
     console, AbortController, Uint8ClampedArray, Uint8Array, Map, Promise,
     TileView: { createTileLoader },
+    QueueView: require('../web/queue-view.js'),
+    TimelineView: { render: () => ({ rows: [], attempts: [] }), describe() {} },
     localStorage: { getItem: key => stored[key], removeItem: key => delete stored[key] },
     document: { getElementById: id => { assert.ok(elements.has(id), 'HTML 中缺失 ' + id); return element(id); },
       createElement: () => element('offscreen-' + elements.size), activeElement: { id: '' } },
     Image: class { set src(value) { queueMicrotask(() => this.onload && this.onload()); } },
     ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
-    setInterval: () => 1, clearInterval: () => {}, requestAnimationFrame: fn => queueMicrotask(fn),
+    setInterval: fn => { poll = fn; return 1; }, clearInterval: () => {}, requestAnimationFrame: fn => queueMicrotask(fn),
     fetch: async url => {
       if (url.startsWith('/api/tile?')) return response();
       let data;
       if (url === '/api/state') data = { start_ms: 1, jobs: [job], workers: [],
         queue: { high: 0, normal: 0 }, metrics: {}, fs: {}, cache: {} };
       else if (url.startsWith('/api/job?')) data = detail;
-      else if (url.startsWith('/api/events?')) data = { events: [] };
-      else if (url.startsWith('/api/history?')) data = { job_id: 12, tile_idx: 0, attempts: [], state: 'done' };
+      else if (url.startsWith('/api/events?')) {
+        if (eventFailure) throw new Error('events unavailable');
+        data = { events: [] };
+      }
+      else if (url.startsWith('/api/timeline?')) data = { attempts: [], now_ms: 5000 };
+      else if (url.startsWith('/api/history?')) {
+        historyCalls++;
+        if (historyFailure) throw new Error('history unavailable');
+        data = { job_id: 12, tile_idx: Number(new URL(url, 'http://test').searchParams.get('tile')),
+          attempts: structuredClone(attempts), state: 'running', retries: attempts.length - 1 };
+        if (deferHistory) return new Promise(resolve => pendingHistory.push(() =>
+          resolve({ status: 200, ok: true, json: async () => data })));
+      }
       else throw new Error('Unexpected URL ' + url);
       return { status: 200, ok: true, json: async () => data };
     }
@@ -114,4 +130,44 @@ test('控制台接入：作业未完成时绘制真实结果，点击零号块�
   assert.ok(draws.some(call => call.id === 'tileAfter'));
   assert.equal(element('tileStorageLink').hidden, false);
   assert.equal(element('tileStorageLink').href, 'filesystem.html?job=12&tile=0#p2');
+  const attempt = { attempt: 1, slot: 0, pid: 100, dispatch_ms: 1000,
+    end_ms: 0, elapsed_ms: 0, status: 'running' };
+  attempts = [attempt]; eventFailure = true;
+  poll(); await flush(); await flush();
+  assert.match(element('tileHistory').innerHTML, /结束 进行中/);
+  // Without another click, exit, retry and completion replace the panel.
+  attempts = [{ ...attempt, status: 'worker_exit', end_ms: 2000, elapsed_ms: 1000 }];
+  poll(); await flush(); await flush();
+  assert.match(element('tileHistory').innerHTML, /worker_exit/);
+  assert.doesNotMatch(element('tileHistory').innerHTML, /结束 进行中/);
+  attempts.unshift({ ...attempt, attempt: 2, pid: 101, dispatch_ms: 2200 });
+  poll(); await flush(); await flush();
+  assert.match(element('tileHistory').innerHTML, /第 2 次尝试/);
+  attempts[0] = { ...attempts[0], status: 'ok', end_ms: 3000, elapsed_ms: 800 };
+  poll(); await flush(); await flush();
+  assert.match(element('tileHistory').innerHTML, /800 ms/);
+  assert.match(element('historyStatus').textContent, /最近更新/);
+  const completed = element('tileHistory').innerHTML;
+  historyFailure = true; poll(); await flush(); await flush();
+  assert.equal(element('tileHistory').innerHTML, completed);
+  assert.match(element('historyStatus').textContent, /下一轮自动重试/);
+  historyFailure = false; deferHistory = true;
+  poll(); await flush();
+  const calls = historyCalls;
+  poll(); poll(); await flush();
+  assert.equal(historyCalls, calls, 'slow history request is not superseded each tick');
+  // Switch to tile 1 while the old tile 0 request remains unresolved.
+  element('tileCanvas').listeners.click({ clientX: 2, clientY: .5 });
+  assert.match(element('tileHistory').textContent, /正在加载/);
+  assert.equal(pendingHistory.length, 2);
+  pendingHistory[1](); await flush();
+  assert.match(element('tileInfo').textContent, /图块 1/);
+  pendingHistory[0](); await flush();
+  assert.match(element('tileInfo').textContent, /图块 1/, 'old tile response is ignored');
+  // Logout invalidates even a response which ignores abort.
+  poll(); await flush();
+  element('btnLogout').listeners.click();
+  pendingHistory[2](); await flush();
+  assert.equal(element('tileInfo').textContent, '');
+  assert.equal(element('historyStatus').textContent, '');
 });

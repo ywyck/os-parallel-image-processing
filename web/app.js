@@ -21,6 +21,7 @@
   var tileRects = [];
   var timer = null;
   var viewRevision = 0, detailRequest = 0, historyRequest = 0;
+  var historyPending = null, historySelection = '';
   var imageLoading = false, imageError = false;
   var drawPending = false;
   var timelineSnapshot = null, timelineSelected = '', timelineRevision = 0;
@@ -127,6 +128,8 @@
       }
       state = s;
       renderState();
+      // History refresh must not depend on event or job-detail requests succeeding.
+      if (selTile !== null) loadTileHistory();
       return apiJSON('/api/events?since=' + lastSeq);
     }).then(function (e) {
       if (session !== token) return;
@@ -388,6 +391,12 @@
 
   function resetCanvasView() {
     viewRevision++;
+    if (historyPending) historyPending.controller.abort();
+    historyPending = null; historySelection = ''; historyRequest++;
+    $('tileInfo').textContent = '';
+    $('tileHistory').className = 'history empty';
+    $('tileHistory').textContent = '点击画布中的图块查看它的每一次尝试。';
+    $('historyStatus').textContent = '';
     tileLoader.reset();
     if (baseImg) baseImg.onload = baseImg.onerror = null;
     baseImg = null; baseImgKey = ''; imageLoading = false; imageError = false;
@@ -402,7 +411,6 @@
       selJobDetail = d;
       tileLoader.update(id, d.tiles);
       drawCanvas();
-      if (selTile !== null) loadTileHistory();
     }).catch(function () {});
   }
 
@@ -528,10 +536,24 @@
 
   function loadTileHistory() {
     if (selJob === null || selTile === null) return;
-    var id = selJob, tile = selTile, revision = viewRevision, request = ++historyRequest;
-    apiJSON('/api/history?job=' + id + '&tile=' + tile).then(function (h) {
+    var id = selJob, tile = selTile, revision = viewRevision;
+    var key = revision + ':' + id + ':' + tile;
+    // Keep a slow request alive across polling ticks; do not starve it with newer requests.
+    if (historyPending && historyPending.key === key) return;
+    if (historyPending) historyPending.controller.abort();
+    if (historySelection !== key) {
+      historySelection = key;
+      $('tileInfo').textContent = '作业 ' + id + ' · 图块 ' + tile;
+      $('tileHistory').className = 'history empty';
+      $('tileHistory').textContent = '正在加载执行历史…';
+      $('historyStatus').textContent = '';
+    }
+    var request = ++historyRequest;
+    var pending = { key: key, controller: new AbortController() };
+    historyPending = pending;
+    apiJSON('/api/history?job=' + id + '&tile=' + tile, { signal: pending.controller.signal }).then(function (h) {
       if (revision !== viewRevision || id !== selJob || tile !== selTile || request !== historyRequest) return;
-      if (h.error) { $('tileHistory').innerHTML = '<div class="muted">未找到该图块</div>'; return; }
+      if (h.error) throw new Error(h.error);
       $('tileInfo').textContent = '作业 ' + h.job_id + ' · 图块 ' + h.tile_idx +
         ' · (' + h.x + ',' + h.y + ') ' + h.w + '×' + h.h + ' · ' + h.state +
         ' · 重试 ' + h.retries + ' 次';
@@ -542,14 +564,22 @@
           badge(a.status, a.status) +
           '<span class="muted">worker #' + a.slot + ' · PID ' + a.pid + '</span></div>' +
           '<div class="meta">派发 ' + fmtTime(a.dispatch_ms) +
-          ' · 耗时 ' + fmtMs(a.elapsed_ms) +
+          ' · 结束 ' + (a.end_ms ? fmtTime(a.end_ms) : '进行中') +
+          ' · 耗时 ' + (a.end_ms ? (a.elapsed_ms === 0 ? '0 ms' : fmtMs(a.elapsed_ms)) :
+            fmtMs(Math.max(0, Date.now() - a.dispatch_ms)) + '（进行中）') +
           (a.reason ? ' · 原因：' + esc(a.reason) : '') + '</div>' +
           '</div>';
       });
       if (!html) html = '<div class="muted">该图块还没有任何尝试记录。</div>';
       $('tileHistory').className = 'history';
       $('tileHistory').innerHTML = html;
-    }).catch(function () {});
+      $('historyStatus').textContent = '随轮询自动更新 · 最近更新 ' + fmtTime(Date.now());
+    }).catch(function (error) {
+      if (revision !== viewRevision || id !== selJob || tile !== selTile || request !== historyRequest) return;
+      $('historyStatus').textContent = '历史更新失败，保留当前内容，下一轮自动重试。';
+    }).finally(function () {
+      if (historyPending === pending) historyPending = null;
+    });
   }
 
   /* ---------------- 交互：选作业 / 提交 / 管理 ---------------- */
