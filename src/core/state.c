@@ -1373,3 +1373,45 @@ int srv_restore(const char *path, char *err, size_t err_len) {
     srv_emit("RESTORE_DONE", 0, 0, 0, -1, 0, "恢复作业=%d", resumed);
     return 0;
 }
+
+/* Filesystem visualization adapters: serialize only after snapshot lock release. */
+int srv_fs_overview_json(buf_t *out, int has_generation, uint64_t generation) {
+    if (!fs_is_mounted()) return -ENODEV;
+    fs_layout_snapshot_t x;
+    int rc = fs_inspect_layout(&x);
+    if (rc) return !fs_is_mounted() ? -ENODEV : rc;
+    if (has_generation && generation != x.mount_generation) return -ESTALE;
+    if (x.free_blocks > x.data.block_count || x.free_inodes > x.inode_count) return -EIO;
+    uint32_t used = x.data.block_count - x.free_blocks;
+    rc = buf_printf(out, "{\"schema_version\":1,\"mount_generation\":\"%llu\",\"magic\":%u,\"version\":%u,\"block_size\":%u,\"total_blocks\":%u,\"inode_size\":%u,\"inode_count\":%u,\"root_ino\":%u,\"free_blocks\":%u,\"free_inodes\":%u,\"allocated_inodes\":%u,\"disk_bytes\":%llu,\"data_blocks\":%u,\"used_data_blocks\":%u,\"data_bytes\":%llu,\"used_data_bytes\":%llu,\"free_data_bytes\":%llu,\"data_utilization\":%.12f,\"regions\":[",
+        (unsigned long long)x.mount_generation, x.magic, x.version, x.block_size, x.total_blocks, x.inode_size, x.inode_count, x.root_ino, x.free_blocks, x.free_inodes, x.inode_count-x.free_inodes,
+        (unsigned long long)x.total_blocks*x.block_size, x.data.block_count, used,
+        (unsigned long long)x.data.block_count*x.block_size, (unsigned long long)used*x.block_size,
+        (unsigned long long)x.free_blocks*x.block_size, x.data.block_count ? (double)used/x.data.block_count : 0);
+    fs_layout_region_t regions[] = {x.superblock,x.inode_bitmap,x.block_bitmap,x.inode_table,x.data};
+    const char *names[] = {"superblock","inode_bitmap","block_bitmap","inode_table","data"};
+    for (unsigned i=0; !rc && i<5; ++i) rc = buf_printf(out, "%s{\"type\":\"%s\",\"start_block\":%u,\"block_count\":%u,\"byte_size\":%llu}", i ? "," : "", names[i], regions[i].start_block, regions[i].block_count, (unsigned long long)regions[i].block_count*x.block_size);
+    if (!rc) rc = buf_append_str(out, "]}");
+    return rc;
+}
+
+int srv_fs_bitmap_json(buf_t *out, int inodes, int aggregate, uint32_t start,
+    uint32_t count, uint32_t buckets, int has_generation, uint64_t generation) {
+    if (!fs_is_mounted()) return -ENODEV;
+    fs_bitmap_bucket_t items[FS_INSPECT_MAX_BUCKETS];
+    uint8_t states[FS_INSPECT_MAX_ITEMS];
+    fs_bucket_snapshot_t a; fs_range_snapshot_t d;
+    int rc;
+    if (aggregate) rc = inodes ? fs_inspect_inode_buckets(start,count,buckets,items,FS_INSPECT_MAX_BUCKETS,&a) : fs_inspect_block_buckets(start,count,buckets,items,FS_INSPECT_MAX_BUCKETS,&a);
+    else rc = inodes ? fs_inspect_inode_range(start,count,states,sizeof states,&d) : fs_inspect_block_range(start,count,states,sizeof states,&d);
+    if (rc) return !fs_is_mounted() ? -ENODEV : rc;
+    uint64_t gen = aggregate ? a.mount_generation : d.mount_generation;
+    if (has_generation && generation != gen) return -ESTALE;
+    rc = buf_printf(out, "{\"schema_version\":1,\"mount_generation\":\"%llu\",\"kind\":\"%s\",\"mode\":\"%s\",\"start\":%u,\"count\":%u,\"allocated_count\":%u,\"free_count\":%u,\"%s\":[", (unsigned long long)gen, inodes ? "inode" : "block", aggregate ? "aggregate" : "detail", start,count,aggregate ? a.allocated_count : d.allocated_count,aggregate ? a.free_count : d.free_count,aggregate ? "buckets" : "states");
+    for (uint32_t i=0; !rc && i<(aggregate ? a.bucket_count : count); ++i) {
+        if (aggregate) rc = buf_printf(out,"%s{\"start\":%u,\"count\":%u,\"allocated_count\":%u,\"free_count\":%u}",i ? "," : "",items[i].start,items[i].count,items[i].allocated_count,items[i].free_count);
+        else rc = buf_printf(out,"%s%u",i ? "," : "",states[i]);
+    }
+    if (!rc) rc = buf_append_str(out,"]}");
+    return rc;
+}

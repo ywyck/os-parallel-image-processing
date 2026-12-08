@@ -1548,6 +1548,54 @@ static void test_inspect_snapshots(void) {
     CHECK(fs_unmount() == 0, "inspect final unmount");
 }
 
+static void test_inspect_buckets(void) {
+    char img[600]; img_path(img,sizeof img,"t_buckets.img");
+    CHECK(fs_format(img,8192,128)==0 && fs_mount(img)==0,"bucket mount");
+    fs_bitmap_bucket_t items[512]; fs_bucket_snapshot_t snap;
+    uint8_t states[4096]; fs_range_snapshot_t detail;
+    fs_cache_stats_t before={0},after={0}; uint32_t q1[64],q2[64];
+    fs_cache_get_stats(&before); size_t qn=bc_order(q1,64);
+    for (int ino=0;ino<2;++ino) {
+        uint32_t count=ino?128:4096;
+        CHECK((ino?fs_inspect_inode_range(0,count,states,sizeof states,&detail):fs_inspect_block_range(0,count,states,sizeof states,&detail))==0,"bucket detail reference");
+        CHECK((ino?fs_inspect_inode_buckets(0,count,7,items,512,&snap):fs_inspect_block_buckets(0,count,7,items,512,&snap))==0,"bucket query");
+        uint32_t next=0,allocated=0; int good=1;
+        for(uint32_t i=0;i<snap.bucket_count;++i) {
+            unsigned n=0; for(uint32_t j=0;j<items[i].count;++j)n+=states[items[i].start+j];
+            if(items[i].start!=next || items[i].allocated_count!=n || n+items[i].free_count!=items[i].count)good=0;
+            next+=items[i].count; allocated+=n;
+        }
+        CHECK(good && next==count && allocated==detail.allocated_count && snap.allocated_count==allocated,"bucket exact coverage and counts");
+    }
+    CHECK(fs_inspect_block_buckets(1,10,3,items,512,&snap)==0 && snap.bucket_count==3 && items[2].count==2,"short last bucket nonzero start");
+    CHECK(fs_inspect_block_buckets(8191,1,1,items,512,&snap)==0 && snap.free_count==1,"last block free");
+    CHECK(fs_inspect_inode_buckets(0,2,1,items,512,&snap)==0 && snap.allocated_count==2,"reserved inodes allocated");
+    CHECK(fs_inspect_block_buckets(0,8192,512,items,512,&snap)==0 && snap.bucket_count==512,"large aggregation");
+    fs_bucket_snapshot_t saved=snap; fs_bitmap_bucket_t first=items[0];
+    CHECK(fs_inspect_block_buckets(UINT32_MAX,2,1,items,512,&snap)==-EINVAL && snap.count==saved.count && items[0].count==first.count,"overflow leaves output unchanged");
+    CHECK(fs_inspect_block_buckets(0,1048577,1,items,512,&snap)==-EINVAL && fs_inspect_block_buckets(0,1,513,items,512,&snap)==-EINVAL && fs_inspect_block_buckets(0,2,2,items,1,&snap)==-EINVAL,"bucket bounds");
+    CHECK(fs_inspect_inode_buckets(127,2,1,items,512,&snap)==-EINVAL && fs_inspect_inode_buckets(0,0,1,items,512,&snap)==-EINVAL && fs_inspect_inode_buckets(0,1,0,items,512,&snap)==-EINVAL,"inode bucket bounds");
+    CHECK(fs_inspect_block_buckets(0,1,1,NULL,512,&snap)==-EINVAL && fs_inspect_inode_buckets(0,1,1,items,512,NULL)==-EINVAL,"null bucket outputs");
+    fs_cache_get_stats(&after);
+    CHECK(!memcmp(&before,&after,sizeof before) && bc_order(q2,64)==qn && !memcmp(q1,q2,qn*sizeof(uint32_t)),"buckets preserve cache");
+    CHECK(fs_inspect_block_buckets(0,8192,1,items,512,&snap)==0,"bucket allocation baseline"); uint32_t used=snap.allocated_count;
+    CHECK(fs_write_file("/bucket","x",1)==0 && fs_inspect_block_buckets(0,8192,1,items,512,&snap)==0 && snap.allocated_count==used+1,"bucket allocation change");
+    CHECK(fs_unlink("/bucket")==0 && fs_inspect_block_buckets(0,8192,1,items,512,&snap)==0 && snap.allocated_count==used,"bucket allocation restored");
+    pthread_t worker; int started=pthread_create(&worker,NULL,inspect_business,NULL); CHECK(!started,"bucket concurrent worker");
+    int bad=0;
+    for(unsigned i=0;i<100;++i) {
+        if(fs_inspect_block_buckets(0,8192,128,items,512,&snap)) {bad++;continue;}
+        uint32_t n=0,a=0;
+        for(uint32_t j=0;j<snap.bucket_count;++j){if(items[j].start!=n || items[j].allocated_count+items[j].free_count!=items[j].count)bad++;n+=items[j].count;a+=items[j].allocated_count;}
+        if(n!=8192 || a!=snap.allocated_count || a+snap.free_count!=8192)bad++;
+        if(fs_inspect_inode_buckets(0,128,17,items,512,&snap) || snap.allocated_count+snap.free_count!=128)bad++;
+    }
+    if(!started){void *result;pthread_join(worker,&result);CHECK(!result,"bucket worker result");}
+    CHECK(!bad,"concurrent bucket consistency");
+    char report[4096]; CHECK(fs_check(0,report,sizeof report)==0,"bucket fsck: %s",report);
+    CHECK(fs_unmount()==0,"bucket unmount");
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -1556,6 +1604,7 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_inspect_buckets();
     test_inspect_cache();
     test_inspect_snapshots();
     test_cache_exact();

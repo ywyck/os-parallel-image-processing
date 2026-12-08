@@ -279,6 +279,10 @@ int       q_count_priority(int priority);
 
 /* ---------------- 查询（生成 JSON / 二进制） ---------------- */
 
+/* Filesystem adapters take no server-state lock; negative errno on failure. */
+int srv_fs_overview_json(buf_t *out, int has_generation, uint64_t generation);
+int srv_fs_bitmap_json(buf_t *out, int inodes, int aggregate, uint32_t start,
+    uint32_t count, uint32_t buckets, int has_generation, uint64_t generation);
 void srv_state_json(buf_t *out);
 void srv_job_json(uint32_t job_id, buf_t *out);
 void srv_list_jobs_json(const char *owner_or_null, buf_t *out);

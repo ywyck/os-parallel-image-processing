@@ -53,6 +53,7 @@ typedef struct {
     char method[8];
     char path[512];
     char query[1024];
+    int fs_bad_query;
     qparam_t q[HTTP_MAX_QUERY];
     int  nq;
     char token[80];
@@ -193,6 +194,56 @@ static void serve_static(int fd, const char *path) {
  *                          路由
  * ===================================================================== */
 
+/* Filesystem-only parser: literal ASCII decimal values, no URL escapes. */
+static int fs_uint(const char *value, uint64_t limit, uint64_t *out) {
+    if (!*value) return -EINVAL;
+    uint64_t n = 0;
+    for (const char *p=value; *p; ++p) {
+        if (*p<'0' || *p>'9' || n > (limit-(unsigned)(*p-'0'))/10) return -EINVAL;
+        n=n*10+(unsigned)(*p-'0');
+    }
+    *out=n; return 0;
+}
+static void fs_route(int fd, const req_t *r, int role) {
+    if (role != ROLE_ADMIN) { send_err(fd,403,"Forbidden","需要管理员权限"); return; }
+    if (strcmp(r->method,"GET")) { send_err(fd,405,"Method Not Allowed","仅允许 GET"); return; }
+    int overview = !strcmp(r->path,"/api/fs/overview");
+    int inodes = !strcmp(r->path,"/api/fs/inodes");
+    if (!overview && !inodes && strcmp(r->path,"/api/fs/blocks")) { send_err(fd,404,"Not Found","未知接口"); return; }
+    unsigned seen=0; uint64_t start=0,count=0,buckets=0,generation=0; int aggregate=0;
+    char query[sizeof r->query]; str_copy(query,sizeof query,r->query);
+    int bad=r->fs_bad_query;
+    for (char *p=query; *p && !bad;) {
+        char *next=strchr(p,'&'); if (next) { *next++=0; if (!*next) bad=1; }
+        char *eq=strchr(p,'='); if (!eq || eq==p) { bad=1; break; } *eq++=0;
+        unsigned bit=0; uint64_t *dest=NULL,limit=UINT32_MAX;
+        if (!strcmp(p,"mode")) {
+            bit=1;
+            if (!strcmp(eq,"aggregate")) aggregate=1;
+            else if (strcmp(eq,"detail")) bad=1;
+        } else if (!strcmp(p,"start")) { bit=2; dest=&start; }
+        else if (!strcmp(p,"count")) { bit=4; dest=&count; }
+        else if (!strcmp(p,"buckets")) { bit=8; dest=&buckets; }
+        else if (!strcmp(p,"generation")) { bit=16; dest=&generation; limit=UINT64_MAX; }
+        else bad=1;
+        if (seen & bit) bad=1;
+        seen |= bit;
+        if (dest && fs_uint(eq,limit,dest)) bad=1;
+        if (!next) break;
+        p=next;
+    }
+    if (overview ? (seen & ~16u) != 0 : ((seen & 7)!=7 || !count || (aggregate ? (!(seen&8) || !buckets || buckets>512 || count>1048576) : ((seen&8) || count>4096)))) bad=1;
+    if (bad) { send_err(fd,400,"Bad Request","非法文件系统查询参数"); return; }
+    buf_t out; buf_init(&out);
+    int rc=overview ? srv_fs_overview_json(&out,!!(seen&16),generation) : srv_fs_bitmap_json(&out,inodes,aggregate,(uint32_t)start,(uint32_t)count,(uint32_t)buckets,!!(seen&16),generation);
+    if (!rc) send_json(fd,200,"OK",&out);
+    else if (rc==-ENODEV) send_err(fd,503,"Service Unavailable","文件系统未挂载");
+    else if (rc==-ESTALE) send_err(fd,409,"Conflict","挂载代际不匹配");
+    else if (rc==-EINVAL) send_err(fd,400,"Bad Request","查询范围无效");
+    else send_err(fd,500,"Internal Server Error","文件系统查询失败");
+    buf_free(&out);
+}
+
 static int require_auth(int fd, const req_t *r, char *user, size_t un, int *role) {
     if (!r->token[0]) {
         send_err(fd, 401, "Unauthorized", "缺少令牌，请先登录");
@@ -246,6 +297,7 @@ static void route(int fd, req_t *r, const uint8_t *body, size_t body_len) {
     }
 
     if (require_auth(fd, r, user, sizeof user, &role) != 0) return;
+    if (str_starts_with(r->path, "/api/fs/")) { fs_route(fd, r, role); return; }
 
     buf_t b;
     buf_init(&b);
@@ -464,6 +516,19 @@ static void *http_conn(void *arg) {
         close(fd);
         return NULL;
     }
+    /* Detect truncation before the existing path/query split, for new routes only. */
+    const char *target = strchr(text, ' ');
+    if (target) {
+        while (*target == ' ') ++target;
+        const char *end = strchr(target, ' ');
+        if (!strncmp(target, "/api/fs/", 8)) {
+            if (!end || (size_t)(end-target) >= sizeof r.path ||
+                (end && (size_t)(end-target) != strlen(r.path)) ||
+                (strcmp(version,"HTTP/1.1") && strcmp(version,"HTTP/1.0"))) r.fs_bad_query=1;
+            for (const char *p=target; end && p<end; ++p)
+                if ((unsigned char)*p <= 32 || (unsigned char)*p >= 127) r.fs_bad_query=1;
+        }
+    }
     char *qm = strchr(r.path, '?');
     if (qm) {
         *qm = 0;
@@ -533,7 +598,7 @@ static void *http_conn(void *arg) {
     }
     buf_free(&head);
 
-    if (str_eq(r.method, "OPTIONS")) {
+    if (str_eq(r.method, "OPTIONS") && !str_starts_with(r.path, "/api/fs/")) {
         send_raw(fd, 204, "No Content", "text/plain", NULL, 0, NULL);
     } else {
         route(fd, &r, body, body_len);

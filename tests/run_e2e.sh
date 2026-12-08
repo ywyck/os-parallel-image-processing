@@ -128,6 +128,9 @@ check "构建产物齐全" test -x "$BIN/server" -a -x "$BIN/client" -a -x "$BIN
 start_server || exit 1
 info "服务端已启动 (pid=$SRV_PID)"
 
+# Stable stage before any jobs are submitted: cross-request bitmap comparisons.
+check "Filesystem HTTP API" python3 tests/test_fs_http.py --base "http://127.0.0.1:$HTTP_PORT"
+
 # ---------------------------------------------------------------- T1
 
 say "T1 提交作业并校验结果与串行参考一致"

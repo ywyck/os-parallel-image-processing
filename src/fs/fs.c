@@ -1101,6 +1101,37 @@ const char *fs_image_path(void) { return G.mounted ? G.image : NULL; }
 
 /* ---------------- 元数据查询 ---------------- */
 
+static int inspect_buckets(uint32_t start, uint32_t count, uint32_t requested,
+    fs_bitmap_bucket_t *buckets, size_t capacity, fs_bucket_snapshot_t *out, int inodes) {
+    if (!buckets || !out || !count || count > FS_INSPECT_MAX_SCAN || !requested || requested > FS_INSPECT_MAX_BUCKETS) return -EINVAL;
+    uint32_t width = count / requested + (count % requested != 0);
+    uint32_t actual = count / width + (count % width != 0);
+    if (capacity < actual) return -EINVAL;
+    LOCK();
+    if (!G.mounted) { UNLOCK(); return -ENODEV; }
+    uint32_t total = inodes ? G.sb.inode_count : G.sb.total_blocks;
+    if (start >= total || count > total - start) { UNLOCK(); return -EINVAL; }
+    const uint8_t *map = inodes ? G.ibmap : G.bmap;
+    fs_bucket_snapshot_t snap = { .mount_generation = G.mount_gen, .start = start, .count = count, .bucket_count = actual };
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < actual; ++i) {
+        fs_bitmap_bucket_t b = { .start = start + done, .count = count - done < width ? count - done : width };
+        for (uint32_t j = 0; j < b.count; ++j) b.allocated_count += bm_test(map, b.start + j);
+        b.free_count = b.count - b.allocated_count;
+        buckets[i] = b; done += b.count; snap.allocated_count += b.allocated_count;
+    }
+    snap.free_count = count - snap.allocated_count; *out = snap;
+    UNLOCK(); return 0;
+}
+int fs_inspect_block_buckets(uint32_t start, uint32_t count, uint32_t requested,
+    fs_bitmap_bucket_t *buckets, size_t capacity, fs_bucket_snapshot_t *out) {
+    return inspect_buckets(start, count, requested, buckets, capacity, out, 0);
+}
+int fs_inspect_inode_buckets(uint32_t start, uint32_t count, uint32_t requested,
+    fs_bitmap_bucket_t *buckets, size_t capacity, fs_bucket_snapshot_t *out) {
+    return inspect_buckets(start, count, requested, buckets, capacity, out, 1);
+}
+
 int fs_inspect_layout(fs_layout_snapshot_t *out) {
     if (!out) return -EINVAL;
     LOCK();

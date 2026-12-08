@@ -109,6 +109,20 @@ typedef struct {
     uint32_t start, count, allocated_count, free_count;
 } fs_range_snapshot_t;
 
+#define FS_INSPECT_MAX_BUCKETS 512u
+#define FS_INSPECT_MAX_SCAN 1048576u
+typedef struct { uint32_t start, count, allocated_count, free_count; } fs_bitmap_bucket_t;
+typedef struct {
+    uint64_t mount_generation;
+    uint32_t start, count, allocated_count, free_count, bucket_count;
+} fs_bucket_snapshot_t;
+/* One locked snapshot; capacity counts bucket slots. count=0 is rejected.
+ * -ENODEV when unmounted, -EINVAL for invalid bounds; failure leaves outputs intact. */
+int fs_inspect_block_buckets(uint32_t start, uint32_t count, uint32_t requested_buckets,
+    fs_bitmap_bucket_t *buckets, size_t capacity, fs_bucket_snapshot_t *out);
+int fs_inspect_inode_buckets(uint32_t start, uint32_t count, uint32_t requested_buckets,
+    fs_bitmap_bucket_t *buckets, size_t capacity, fs_bucket_snapshot_t *out);
+
 int fs_inspect_layout(fs_layout_snapshot_t *out);
 /* states[i] is 0 (free) or 1 (allocated) at absolute number start+i.
  * count must be 1..4096; capacity is bytes and must be >= count.

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "kind": "block",
+  "mode": "aggregate",
+  "start": 0,
+  "count": 16384,
+  "allocated_count": 36,
+  "free_count": 16348,
+  "buckets": [
+    {
+      "start": 0,
+      "count": 4096,
+      "allocated_count": 36,
+      "free_count": 4060
+    },
+    {
+      "start": 4096,
+      "count": 4096,
+      "allocated_count": 0,
+      "free_count": 4096
+    },
+    {
+      "start": 8192,
+      "count": 4096,
+      "allocated_count": 0,
+      "free_count": 4096
+    },
+    {
+      "start": 12288,
+      "count": 4096,
+      "allocated_count": 0,
+      "free_count": 4096
+    }
+  ]
+}

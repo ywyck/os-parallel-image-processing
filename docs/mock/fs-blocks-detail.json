@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "kind": "block",
+  "mode": "detail",
+  "start": 32,
+  "count": 8,
+  "allocated_count": 4,
+  "free_count": 4,
+  "states": [
+    1,
+    1,
+    1,
+    1,
+    0,
+    0,
+    0,
+    0
+  ]
+}
