@@ -94,7 +94,7 @@ static int inode_read(uint32_t ino, fs_inode_t *out) {
     uint32_t blk = (uint32_t)(off / BS);
     uint32_t within = (uint32_t)(off % BS);
     uint8_t tmp[FS_BLOCK_SIZE];
-    int rc = bc_read(blk, tmp);
+    int rc = bc_read_kind(blk, tmp, BC_METADATA);
     if (rc) return rc;
     memcpy(out, tmp + within, sizeof *out);
     return 0;
@@ -106,7 +106,7 @@ static int inode_write(uint32_t ino, const fs_inode_t *in) {
     uint32_t blk = (uint32_t)(off / BS);
     uint32_t within = (uint32_t)(off % BS);
     uint8_t tmp[FS_BLOCK_SIZE];
-    int rc = bc_read(blk, tmp);
+    int rc = bc_read_kind(blk, tmp, BC_METADATA);
     if (rc) return rc;
     memcpy(tmp + within, in, sizeof *in);
     return bc_write(blk, tmp);
@@ -181,7 +181,7 @@ static int bmap_get(fs_inode_t *ino, uint32_t lblk, int alloc, uint32_t *pblk) {
             new_ind = 1;
         }
         uint32_t ptrs[FS_INDIRECT_PTRS];
-        int rc = bc_read(ino->indirect, ptrs);
+        int rc = bc_read_kind(ino->indirect, ptrs, BC_METADATA);
         if (rc) {
             if (new_ind && block_free(ino->indirect) == 0) ino->indirect = 0;
             return rc;
@@ -219,7 +219,7 @@ static int bmap_get(fs_inode_t *ino, uint32_t lblk, int alloc, uint32_t *pblk) {
         new_dind = 1;
     }
     uint32_t l1[FS_INDIRECT_PTRS];
-    int rc = bc_read(ino->dindirect, l1);
+    int rc = bc_read_kind(ino->dindirect, l1, BC_METADATA);
     if (rc) {
         if (new_dind && block_free(ino->dindirect) == 0) ino->dindirect = 0;
         return rc;
@@ -242,7 +242,7 @@ static int bmap_get(fs_inode_t *ino, uint32_t lblk, int alloc, uint32_t *pblk) {
         new_l1 = 1;
     }
     uint32_t l2[FS_INDIRECT_PTRS];
-    rc = bc_read(l1[i1], l2);
+    rc = bc_read_kind(l1[i1], l2, BC_METADATA);
     if (rc) {
         if (new_l1) {
             uint32_t child = l1[i1];
@@ -302,7 +302,7 @@ static ssize_t inode_read_data(fs_inode_t *ino, uint32_t off, void *buf, size_t 
         } else if (rc) {
             return rc;
         } else {
-            rc = bc_read(pblk, blk);
+            rc = bc_read_kind(pblk, blk, ino->mode == FS_MODE_FILE ? BC_DATA : ino->mode == FS_MODE_DIR ? BC_METADATA : BC_OTHER);
             if (rc) return rc;
             memcpy(out + done, blk + within, chunk);
         }
@@ -345,7 +345,7 @@ static ssize_t inode_write_data(fs_inode_t *ino, uint32_t off, const void *buf, 
             return (ssize_t)done;
         }
         if (chunk < BS) { /* 部分块写入：先读回原内容 */
-            rc = bc_read(pblk, blk);
+            rc = bc_read_kind(pblk, blk, ino->mode == FS_MODE_FILE ? BC_DATA : ino->mode == FS_MODE_DIR ? BC_METADATA : BC_OTHER);
             if (rc) { if (err) *err = rc; return (ssize_t)done; }
         }
         memcpy(blk + within, in + done, chunk);
@@ -360,7 +360,7 @@ static ssize_t inode_write_data(fs_inode_t *ino, uint32_t off, const void *buf, 
 /* Only reclaim a detached tree. On I/O failure leave allocated orphans for FSCK. */
 static int free_index_tree(uint32_t blk, unsigned depth) {
     uint32_t ptrs[FS_INDIRECT_PTRS];
-    int rc = bc_read(blk, ptrs);
+    int rc = bc_read_kind(blk, ptrs, BC_METADATA);
     if (rc) return rc;
     for (uint32_t i = 0; i < FS_INDIRECT_PTRS; ++i) {
         if (!ptrs[i]) continue;
@@ -402,19 +402,19 @@ static uint32_t inode_count_blocks(fs_inode_t *ino) {
     if (ino->indirect) {
         n++;
         uint32_t ptrs[FS_INDIRECT_PTRS];
-        if (bc_read(ino->indirect, ptrs) == 0)
+        if (bc_read_kind(ino->indirect, ptrs, BC_METADATA) == 0)
             for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++)
                 if (ptrs[i]) n++;
     }
     if (ino->dindirect) {
         n++;
         uint32_t l1[FS_INDIRECT_PTRS];
-        if (bc_read(ino->dindirect, l1) == 0) {
+        if (bc_read_kind(ino->dindirect, l1, BC_METADATA) == 0) {
             for (uint32_t i = 0; i < FS_INDIRECT_PTRS; i++) {
                 if (!l1[i]) continue;
                 n++;
                 uint32_t l2[FS_INDIRECT_PTRS];
-                if (bc_read(l1[i], l2) == 0)
+                if (bc_read_kind(l1[i], l2, BC_METADATA) == 0)
                     for (uint32_t j = 0; j < FS_INDIRECT_PTRS; j++)
                         if (l2[j]) n++;
             }
@@ -914,7 +914,7 @@ static int mount_mode(const char *image, int mode) {
     {
         uint8_t blk[FS_BLOCK_SIZE];
         for (uint32_t i = 0; i < sb.inode_bitmap_blocks; i++) {
-            rc = bc_read(sb.inode_bitmap_blk + i, blk);
+            rc = bc_read_kind(sb.inode_bitmap_blk + i, blk, BC_METADATA);
             if (rc) break;
             uint32_t off = i * BS;
             if (off < ibmap_bytes) {
@@ -924,7 +924,7 @@ static int mount_mode(const char *image, int mode) {
             }
         }
         for (uint32_t i = 0; !rc && i < sb.block_bitmap_blocks; i++) {
-            rc = bc_read(sb.block_bitmap_blk + i, blk);
+            rc = bc_read_kind(sb.block_bitmap_blk + i, blk, BC_METADATA);
             if (rc) break;
             uint32_t off = i * BS;
             if (off < bmap_bytes) {
@@ -1908,6 +1908,13 @@ int fs_cache_get_stats(fs_cache_stats_t *st) {
     return 0;
 }
 
+int fs_cache_clear(void) {
+    LOCK();
+    if (!G.mounted) { UNLOCK(); return -EINVAL; }
+    bc_invalidate_all();
+    UNLOCK(); return 0;
+}
+
 void fs_cache_reset_stats(void) {
     if (!G.mounted) return;
     LOCK();
@@ -1945,7 +1952,7 @@ static int scan_block(chk_ctx_t *c, uint32_t block, unsigned depth) {
     if (!bm_test(G.bmap, block)) { chk_error(c, "unallocated block reference", block); c->trusted = 0; }
     if (depth) {
         uint32_t ptrs[FS_INDIRECT_PTRS];
-        int rc = bc_read(block, ptrs);
+        int rc = bc_read_kind(block, ptrs, BC_METADATA);
         if (rc) return rc;
         for (uint32_t i = 0; i < FS_INDIRECT_PTRS; ++i) {
             rc = scan_block(c, ptrs[i], depth - 1);
@@ -1977,7 +1984,7 @@ static int check_locked(int repair, char *report, size_t report_len) {
     /* Bypass cached reads. Bitmaps come from disk; normal mounted counters remain live. */
     bc_invalidate_all();
     fs_super_t disk;
-    rc = bc_read(0, &disk);
+    rc = bc_read_kind(0, &disk, BC_METADATA);
     if (rc) goto out;
     if (disk.checksum != sb_checksum(&disk) || disk.magic != FS_MAGIC ||
         disk.version != FS_VERSION || disk.block_size != BS ||
@@ -1990,7 +1997,7 @@ static int check_locked(int repair, char *report, size_t report_len) {
         uint32_t start = which ? G.sb.block_bitmap_blk : G.sb.inode_bitmap_blk;
         for (uint32_t off = 0; off < bytes; off += BS) {
             uint8_t buf[FS_BLOCK_SIZE];
-            rc = bc_read(start + off / BS, buf); if (rc) goto out;
+            rc = bc_read_kind(start + off / BS, buf, BC_METADATA); if (rc) goto out;
             memcpy(map + off, buf, bytes - off < BS ? bytes - off : BS);
         }
     }

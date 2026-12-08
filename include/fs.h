@@ -148,14 +148,20 @@ typedef struct {
     uint64_t accesses;  /* 访问总次数（读 + 写） */
     uint64_t hits;
     uint64_t misses;
-    uint64_t evictions;
-    uint64_t writes;    /* 写穿透次数 */
+    uint64_t evictions; /* Capacity-pressure and resize removals; excludes invalidation. */
+    uint64_t writes;    /* Write requests, including failures. */
+    uint64_t backend_reads, backend_writes; /* Block requests, not physical disk IO. */
+    uint64_t read_errors, write_errors;
+    /* Index 0=other, 1=metadata, 2=file data. Reads include failed requests. */
+    uint64_t class_reads[3], class_hits[3], class_misses[3];
 } fs_cache_stats_t;
 
 /** 配置缓存容量（块数）；0 表示关闭缓存。 */
 int  fs_cache_configure(uint32_t capacity_blocks);
 int  fs_cache_get_stats(fs_cache_stats_t *st);
 void fs_cache_reset_stats(void);
+/* Clear entries only; preserve capacity/statistics, no eviction counted. */
+int fs_cache_clear(void);
 
 /* ---------------- 一致性检查 ---------------- */
 

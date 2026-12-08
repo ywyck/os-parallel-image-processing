@@ -568,7 +568,8 @@ static void test_cache(void) {
     double rates[3];
     uint32_t caps[3] = { 8, 48, 160 };
     for (int k = 0; k < 3; k++) {
-        fs_cache_configure(caps[k]);
+        CHECK(fs_cache_configure(caps[k]) == 0, "cache configure");
+        CHECK(fs_cache_clear() == 0, "cold cache start");
         fs_cache_reset_stats();
         for (int i = 0; i < 10; i++) {
             void *d = NULL;
@@ -668,8 +669,14 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
     if (g_pread_fail_after > 0) --g_pread_fail_after;
     return syscall(SYS_pread64, fd, buf, count, offset);
 }
+static int g_pwrite_partial_fail = 0;
 static int g_pwrite_fail_after = -1;
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    if (g_pwrite_partial_fail) {
+        g_pwrite_partial_fail = 0;
+        g_pwrite_fail_after = 0;
+        return syscall(SYS_pwrite64, fd, buf, count / 2, offset);
+    }
     if (g_pwrite_fail_after == 0) {
         g_pwrite_fail_after = -1;
         errno = EIO; return -1;
@@ -1333,6 +1340,82 @@ static void test_n3_corruption(void) {
 #endif
 }
 
+static void test_cache_exact(void) {
+    char img[600]; img_path(img, sizeof img, "t_cache_raw.img");
+    CHECK(!fs_is_mounted(), "raw cache requires unmounted FS");
+    int fd = open(img, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "raw image open"); if (fd < 0) return;
+    CHECK(ftruncate(fd, (off_t)2050 * FS_BLOCK_SIZE) == 0, "raw image size");
+    uint8_t buf[FS_BLOCK_SIZE], expected[FS_BLOCK_SIZE];
+    for (unsigned i = 1; i <= 5; ++i) {
+        fill(buf, sizeof buf, i);
+        CHECK(pwrite(fd, buf, sizeof buf, (off_t)i * FS_BLOCK_SIZE) == sizeof buf, "raw seed");
+    }
+    bc_set_fd(fd); CHECK(bc_init(3) == 0, "raw init");
+    const uint32_t seq[] = {1,2,3,1,4,2,1,5};
+    const uint32_t order[][3] = {{1,0,0},{2,1,0},{3,2,1},{1,3,2},{4,1,3},{2,4,1},{1,2,4},{5,1,2}};
+    for (unsigned i = 0; i < 8; ++i) {
+        fill(expected, sizeof expected, seq[i]);
+        CHECK(bc_read_kind(seq[i], buf, BC_DATA) == 0 && !memcmp(buf, expected, sizeof buf), "LRU content step %u", i);
+        uint32_t actual[3]; size_t count = i < 2 ? i + 1 : 3;
+        CHECK(bc_order(actual, 3) == count && !memcmp(actual, order[i], count * sizeof(uint32_t)), "LRU order step %u", i);
+    }
+    fs_cache_stats_t st; bc_get_stats(&st);
+    CHECK(st.accesses == 8 && st.hits == 2 && st.misses == 6 && st.evictions == 3 && st.backend_reads == 6, "exact 25 percent LRU");
+    CHECK(st.class_reads[BC_DATA] == 8 && st.class_hits[BC_DATA] == 2, "data classification");
+    bc_reset_stats(); CHECK(bc_read(5, buf) == 0, "reset preserves warm cache");
+    bc_get_stats(&st); CHECK(st.hits == 1 && st.backend_reads == 0, "warm reset count");
+    CHECK(bc_resize(1) == 0, "shrink"); uint32_t blocks[4];
+    CHECK(bc_order(blocks, 4) == 1 && blocks[0] == 5, "shrink keeps MRU");
+    CHECK(bc_read(1, buf) == 0 && bc_order(blocks, 4) == 1 && blocks[0] == 1, "capacity one eviction");
+    CHECK(bc_resize(4) == 0, "grow");
+    CHECK(bc_read(1025, buf) == 0 && bc_read(2049, buf) == 0, "hash collision insertion");
+    bc_invalidate(1025);
+    CHECK(bc_read(1, buf) == 0 && bc_read(2049, buf) == 0, "collision deletion preserves neighbours");
+    memset(expected, 0x7a, sizeof expected);
+    CHECK(bc_write(1, expected) == 0 && bc_read(1, buf) == 0 && !memcmp(buf, expected, sizeof buf), "write through content");
+#ifdef __linux__
+    g_pwrite_fail_after = 0;
+    CHECK(bc_write(1, buf) == -EIO, "failed write");
+    CHECK(bc_order(blocks, 4) == 1 && blocks[0] == 2049, "failed write invalidation");
+    CHECK(bc_read(1, buf) == 0, "reload write failure");
+    memset(expected, 0x31, sizeof expected); g_pwrite_partial_fail = 1;
+    CHECK(bc_write(1, expected) == -EIO, "partial write failure");
+    CHECK(bc_read(1, buf) == 0 && !memcmp(buf, expected, sizeof buf / 2) && buf[sizeof buf - 1] == 0x7a, "partial write reloads backend");
+    bc_invalidate(2); g_pread_fail_after = 0;
+    CHECK(bc_read(2, buf) == -EIO, "backend read error");
+    bc_get_stats(&st); CHECK(st.write_errors == 2 && st.read_errors == 1 && st.backend_writes == st.writes, "error statistics");
+#endif
+    bc_get_stats(&st); uint64_t evictions = st.evictions;
+    bc_invalidate_all(); bc_get_stats(&st);
+    CHECK(st.used == 0 && st.capacity == 4 && st.evictions == evictions, "clear not eviction");
+    CHECK(bc_resize(0) == 0 && bc_read(1, buf) == 0 && bc_read(1, buf) == 0, "disabled cache");
+    bc_get_stats(&st); CHECK(st.used == 0, "disabled no entries");
+    CHECK(bc_resize(1) == 0 && bc_read(1, buf) == 0, "reenable cache");
+    bc_get_stats(&st);
+    CHECK(st.accesses == st.hits + st.misses + st.writes && st.class_reads[0] + st.class_reads[1] + st.class_reads[2] == st.hits + st.misses, "stats reconciliation");
+    bc_shutdown(); bc_set_fd(-1); CHECK(close(fd) == 0, "raw close");
+}
+
+static void test_cache_image_switch(void) {
+    char images[2][600];
+    img_path(images[0], sizeof images[0], "t_cache_switch_a.img");
+    img_path(images[1], sizeof images[1], "t_cache_switch_b.img");
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(fs_format(images[i], 64, 16) == 0 && fs_mount(images[i]) == 0, "cache switch prepare");
+        CHECK(fs_write_file("/value", i ? "BBBB" : "AAAA", 4) == 0, "cache switch write");
+        CHECK(fs_unmount() == 0, "cache switch initial unmount");
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned which = i % 2;
+        CHECK(fs_mount(images[which]) == 0, "cache switch mount");
+        void *data = NULL; size_t len = 0;
+        CHECK(fs_read_file("/value", &data, &len) == 0 && len == 4 && !memcmp(data, which ? "BBBB" : "AAAA", 4), "no stale blocks across images");
+        free(data);
+        CHECK(fs_unmount() == 0, "cache switch unmount");
+    }
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -1341,6 +1424,8 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_cache_exact();
+    test_cache_image_switch();
     test_n3_corruption();
     test_n3_inspect_export();
     test_hotfix_boundaries();

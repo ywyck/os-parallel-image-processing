@@ -40,6 +40,8 @@ static struct {
     uint64_t    misses;
     uint64_t    evictions;
     uint64_t    writes;
+    uint64_t backend_reads, backend_writes, read_errors, write_errors;
+    uint64_t class_reads[3], class_hits[3], class_misses[3];
 } C;
 
 static uint32_t bc_hash(uint32_t blk) { return (blk * 2654435761u) % BC_BUCKETS; }
@@ -130,6 +132,10 @@ int bc_init(uint32_t capacity) {
     C.capacity = capacity;
     C.used = 0;
     C.accesses = C.hits = C.misses = C.evictions = C.writes = 0;
+    C.backend_reads = C.backend_writes = C.read_errors = C.write_errors = 0;
+    memset(C.class_reads, 0, sizeof C.class_reads);
+    memset(C.class_hits, 0, sizeof C.class_hits);
+    memset(C.class_misses, 0, sizeof C.class_misses);
     return 0;
 }
 
@@ -155,15 +161,26 @@ int bc_resize(uint32_t capacity) {
     return 0;
 }
 
-int bc_read(uint32_t blk, void *buf) {
+static int backend_read(uint32_t blk, void *buf) {
+    C.backend_reads++;
+    int rc = raw_pread(blk, buf);
+    if (rc) C.read_errors++;
+    return rc;
+}
+
+int bc_read(uint32_t blk, void *buf) { return bc_read_kind(blk, buf, BC_OTHER); }
+
+int bc_read_kind(uint32_t blk, void *buf, unsigned kind) {
+    if (kind > BC_DATA) kind = BC_OTHER;
+    C.class_reads[kind]++;
     C.accesses++;
     if (C.capacity == 0) {
-        C.misses++;
-        return raw_pread(blk, buf);
+        C.misses++; C.class_misses[kind]++;
+        return backend_read(blk, buf);
     }
     bc_entry_t *e = bc_lookup(blk);
     if (e) {
-        C.hits++;
+        C.hits++; C.class_hits[kind]++;
         if (C.head != e) {
             bc_unlink_lru(e);
             bc_push_front(e);
@@ -171,8 +188,8 @@ int bc_read(uint32_t blk, void *buf) {
         memcpy(buf, e->data, FS_BLOCK_SIZE);
         return 0;
     }
-    C.misses++;
-    int rc = raw_pread(blk, buf);
+    C.misses++; C.class_misses[kind]++;
+    int rc = backend_read(blk, buf);
     if (rc) return rc;
 
     if (C.used >= C.capacity && C.tail) {
@@ -193,8 +210,9 @@ int bc_read(uint32_t blk, void *buf) {
 int bc_write(uint32_t blk, const void *buf) {
     C.accesses++;
     C.writes++;
+    C.backend_writes++;
     int rc = raw_pwrite(blk, buf); /* 写穿透：先写入内核 */
-    if (rc) { bc_invalidate(blk); return rc; }
+    if (rc) { C.write_errors++; bc_invalidate(blk); return rc; }
     if (C.capacity == 0) return 0;
 
     bc_entry_t *e = bc_lookup(blk);
@@ -246,8 +264,26 @@ void bc_get_stats(fs_cache_stats_t *st) {
     st->misses = C.misses;
     st->evictions = C.evictions;
     st->writes = C.writes;
+    st->backend_reads = C.backend_reads; st->backend_writes = C.backend_writes;
+    st->read_errors = C.read_errors; st->write_errors = C.write_errors;
+    memcpy(st->class_reads, C.class_reads, sizeof C.class_reads);
+    memcpy(st->class_hits, C.class_hits, sizeof C.class_hits);
+    memcpy(st->class_misses, C.class_misses, sizeof C.class_misses);
 }
 
 void bc_reset_stats(void) {
     C.accesses = C.hits = C.misses = C.evictions = C.writes = 0;
+    C.backend_reads = C.backend_writes = C.read_errors = C.write_errors = 0;
+    memset(C.class_reads, 0, sizeof C.class_reads);
+    memset(C.class_hits, 0, sizeof C.class_hits);
+    memset(C.class_misses, 0, sizeof C.class_misses);
+}
+
+size_t bc_order(uint32_t *blocks, size_t capacity) {
+    size_t n = 0;
+    for (bc_entry_t *e = C.head; e; e = e->next) {
+        if (blocks && n < capacity) blocks[n] = e->blk;
+        ++n;
+    }
+    return n;
 }
