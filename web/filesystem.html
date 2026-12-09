@@ -14,7 +14,7 @@
   <div class="session"><span id="fsSession" class="muted">正在检查登录状态…</span><a id="fsLogin" href="index.html">返回控制台登录</a></div>
 </header>
 <main class="fs-main">
-  <div class="fs-heading"><div><p class="fs-kicker">FILESYSTEM OBSERVABILITY</p><h2>从磁盘到文件，查看真实存储状态</h2><p class="hint">页面框架已就绪。底层观测接口接入前，不展示模拟磁盘数据。</p></div><span class="fs-status">观测数据待接入</span></div>
+  <div class="fs-heading"><div><p class="fs-kicker">FILESYSTEM OBSERVABILITY</p><h2>从磁盘到文件，查看真实存储状态</h2><p class="hint">P1 磁盘分配观测已按 Schema 1 接入；文件映射、缓存与恢复接口待后续交付。</p></div><span class="fs-status">P1 · Schema 1</span></div>
   <nav class="fs-nav" aria-label="Filesystem 子页面">
     <a href="#p1" data-fs-page="p1">P1 磁盘总览</a><a href="#p2" data-fs-page="p2">P2 文件与 inode</a>
     <a href="#p3" data-fs-page="p3">P3 缓存监控</a><a href="#p4" data-fs-page="p4">P4 一致性与恢复</a>
@@ -24,18 +24,23 @@
     <div class="fs-context-actions"><a id="fsBackToJob" href="index.html">返回作业与调度</a><a href="filesystem.html#p2">清除定位</a></div>
   </section>
   <section id="fs-p1" class="fs-panel" aria-labelledby="fs-p1-title">
-    <div class="fs-section-title"><h2 id="fs-p1-title">P1 · 磁盘总览</h2><span class="muted">快照：待接入</span></div>
-    <div class="fs-stats">
-      <div class="card"><span>磁盘容量</span><strong>—</strong><small>等待超级块信息</small></div>
-      <div class="card"><span>已用 / 总数据块</span><strong>— / —</strong><small>等待分配快照</small></div>
-      <div class="card"><span>空闲 inode</span><strong>—</strong><small>等待 inode 位图</small></div>
-      <div class="card"><span>块大小</span><strong>—</strong><small>等待布局信息</small></div>
-    </div>
-    <section class="card"><h3>磁盘布局</h3><div class="fs-empty"><strong>布局快照待接入</strong><p>接入后展示超级块、位图、inode 表与数据区的真实起止块号。</p></div></section>
-    <section class="card"><div class="fs-section-title"><h3>实时块分配图</h3><span class="fs-status">待接入</span></div>
-      <div class="fs-controls"><label>起始物理块<input type="number" min="0" placeholder="待加载" disabled></label><label>区间长度<input type="number" min="1" placeholder="待加载" disabled></label><button disabled>放大此区间</button></div>
-      <div class="fs-empty fs-block-map"><strong>尚无块分配数据</strong><p>加载后可选择区间、放大查看，并定位块所属文件。</p></div>
-      <p class="hint">区间选择将在真实块数与块号单位确定后启用。</p>
+    <div class="fs-section-title"><h2 id="fs-p1-title">P1 · 磁盘总览</h2><span id="fsP1Source" class="fs-status">实时接口 · 管理员专用</span></div>
+    <div class="fs-controls"><button id="fsP1Refresh">重新加载快照</button><a href="filesystem.html?fs_mock=1#p1">开发 Mock 样例</a><a href="filesystem.html#p1">返回实时接口</a></div>
+    <p id="fsP1Status" class="hint" role="status">等待加载磁盘快照。</p>
+    <div id="fsP1Stats" class="fs-stats"><div class="card">暂无容量数据</div></div>
+    <section class="card"><h3>五个磁盘区域</h3><div id="fsRegions"><p class="muted">尚无布局快照。</p></div></section>
+    <section class="card"><h3>物理块分配 · 聚合总览</h3>
+      <p class="hint">颜色填充表示桶内已分配比例；深蓝为已分配，浅色为空闲。包含管理区占用，与数据区使用率口径不同。超大磁盘总览最多扫描前 1048576 块，可在下方按区间查询其余部分。</p>
+      <p id="blocksStatus" class="hint" role="status"></p><div id="blocksMap"></div>
+      <form id="blockForm" class="fs-controls"><label>起始物理块<input id="blockStart" type="number" min="0" step="1" value="0" required disabled></label><label>区间长度<input id="blockCount" type="number" min="1" max="1048576" step="1" value="64" required disabled></label><button id="blockZoom" disabled>放大区间</button></form>
+      <p id="blockDetailStatus" class="hint" role="status"></p><div id="blockDetailMap"></div>
+      <p class="hint">位图仅表示分配状态，不提供任意物理块的反向文件所有权查询。区间超过 4096 块时继续聚合，点击桶逐级放大。</p>
+    </section>
+    <section class="card"><h3>inode 分配图</h3>
+      <p class="hint">总览按桶聚合，点击查看逐项状态。inode 0 与根目录也占分配名额；分配不等于普通文件数量。超大 inode 表总览最多扫描前 1048576 项。</p>
+      <p id="inodesStatus" class="hint" role="status"></p><div id="inodesMap"></div>
+      <form id="inodeForm" class="fs-controls"><label>起始 inode<input id="inodeStart" type="number" min="0" step="1" value="0" required disabled></label><label>区间长度<input id="inodeCount" type="number" min="1" max="1048576" step="1" value="64" required disabled></label><button id="inodeZoom" disabled>查看区间</button></form>
+      <p id="inodeDetailStatus" class="hint" role="status"></p><div id="inodeDetailMap"></div>
     </section>
   </section>
   <section id="fs-p2" class="fs-panel" aria-labelledby="fs-p2-title" hidden>
@@ -61,6 +66,8 @@
   </section>
 </main>
 <script src="cache-demo.js"></script>
+<script src="fs-overview.js"></script>
+<script src="fs-overview-page.js"></script>
 <script src="filesystem-view.js"></script>
 </body>
 </html>

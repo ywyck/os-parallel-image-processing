@@ -1,4 +1,4 @@
-/* Filesystem 页面导航和业务定位。FS JSON 协议未定稿，不猜测文件路径、inode 或块号。 */
+/* Filesystem 导航、作业上下文核验与 P1 Schema 1 生命周期。P2 映射仍待交付。 */
 (function (root) {
   'use strict';
   var PAGES = ['p1', 'p2', 'p3', 'p4'];
@@ -17,6 +17,7 @@
   function init(win, doc) {
     var token = win.localStorage.getItem('oslab_token') || '';
     var revision = 0;
+    var p1 = root.FSOverviewPage ? root.FSOverviewPage.init(win, doc) : null;
     function showSession(text, login) {
       doc.getElementById('fsSession').textContent = text;
       doc.getElementById('fsLogin').hidden = !login;
@@ -28,6 +29,7 @@
         var link = doc.querySelector('[data-fs-page="' + page + '"]');
         if (route.page === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
       });
+      if (p1) p1.visibility();
       var context = doc.getElementById('fsContext'), status = doc.getElementById('fsContextStatus');
       context.hidden = route.job === null && !route.invalid;
       if (route.invalid) {

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "magic": 1296454479,
+  "version": 1,
+  "block_size": 4096,
+  "total_blocks": 16384,
+  "inode_size": 128,
+  "inode_count": 1024,
+  "root_ino": 1,
+  "free_blocks": 16348,
+  "free_inodes": 1022,
+  "allocated_inodes": 2,
+  "disk_bytes": 67108864,
+  "data_blocks": 16349,
+  "used_data_blocks": 1,
+  "data_bytes": 66965504,
+  "used_data_bytes": 4096,
+  "free_data_bytes": 66961408,
+  "data_utilization": 6.116582053948254e-05,
+  "regions": [
+    {
+      "type": "superblock",
+      "start_block": 0,
+      "block_count": 1,
+      "byte_size": 4096
+    },
+    {
+      "type": "inode_bitmap",
+      "start_block": 1,
+      "block_count": 1,
+      "byte_size": 4096
+    },
+    {
+      "type": "block_bitmap",
+      "start_block": 2,
+      "block_count": 1,
+      "byte_size": 4096
+    },
+    {
+      "type": "inode_table",
+      "start_block": 3,
+      "block_count": 32,
+      "byte_size": 131072
+    },
+    {
+      "type": "data",
+      "start_block": 35,
+      "block_count": 16349,
+      "byte_size": 66965504
+    }
+  ]
+}

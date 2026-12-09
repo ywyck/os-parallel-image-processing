@@ -46,3 +46,17 @@
 .filesystem-page a:focus-visible, .workspace-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 900px) { .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .filesystem-page .topbar { flex-wrap: wrap; gap: 12px; } }
 @media (max-width: 600px) { .fs-main { padding: 18px 12px 35px; } .fs-heading h2 { font-size: 18px; } .fs-files-layout, .fs-two-columns, .fs-index-grid { grid-template-columns: 1fr; } .fs-nav { gap: 4px; } .fs-nav a { padding: 8px; } }
+
+#fsP1Stats { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+#fsP1Stats strong { font-size: 21px; overflow-wrap: anywhere; }
+.fs-region-strip { display: flex; height: 30px; margin-top: 18px; overflow: hidden; border-radius: 5px; }
+.fs-region { min-width: 3px; flex-basis: 0; }
+.fs-region-key { display: inline-block; width: 10px; height: 10px; margin-right: 8px; }
+.r0 { background: #8859a4; } .r1 { background: #db8c45; } .r2 { background: #bfad3c; }
+.r3 { background: #45968c; } .r4 { background: #4276bc; }
+.fs-table-scroll { overflow-x: auto; }
+.fs-table-scroll table { width: 100%; }
+.fs-allocation-map { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 4px; max-height: 380px; overflow-y: auto; padding: 4px; }
+.fs-map-cell { color: #142f4a; font-size: 11px; border: 1px solid #9bb3c7; border-radius: 3px; min-height: 30px;
+  background: linear-gradient(to right, #80afd9 var(--fill), #eff4f9 var(--fill)); padding: 5px; }
+.fs-map-cell:hover, .fs-map-cell:focus-visible { outline: 2px solid #265ca2; outline-offset: 1px; }
