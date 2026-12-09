@@ -90,7 +90,7 @@ typedef struct {
 
 /* Read-only in-memory observation. Each call is independently consistent under
  * G.lock, not a disk consistency check or an application transaction snapshot.
- * All APIs return 0 on success, -EINVAL for bad arguments or unmounted state;
+ * All APIs return 0 on success, -EINVAL for bad arguments, -ENODEV when unmounted;
  * output buffers are unchanged on failure. No internal pointers are returned. */
 typedef struct {
     uint32_t start_block, block_count;

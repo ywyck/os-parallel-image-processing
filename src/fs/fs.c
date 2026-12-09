@@ -736,6 +736,7 @@ int fs_format(const char *image, uint32_t total_blocks, uint32_t inode_count) {
     G.sb.inode_table_blk = it_blk;
     G.sb.inode_table_blocks = it_blocks;
     G.sb.data_blk = data_blk;
+    G.alloc_hint = data_blk; /* New image: never inherit another image's Next-Fit cursor. */
     G.sb.root_ino = FS_ROOT_INO;
     G.sb.clean = 1;
     G.sb.mount_count = 0;
@@ -1135,7 +1136,7 @@ int fs_inspect_inode_buckets(uint32_t start, uint32_t count, uint32_t requested,
 int fs_inspect_layout(fs_layout_snapshot_t *out) {
     if (!out) return -EINVAL;
     LOCK();
-    if (!G.mounted) { UNLOCK(); return -EINVAL; }
+    if (!G.mounted) { UNLOCK(); return -ENODEV; }
     fs_layout_snapshot_t snapshot = {
         .mount_generation = G.mount_gen,
         .magic = G.sb.magic, .version = G.sb.version,
@@ -1158,7 +1159,7 @@ static int inspect_range(uint32_t start, uint32_t count, uint8_t *states,
     if (!states || !out || !count || count > FS_INSPECT_MAX_ITEMS || capacity < count)
         return -EINVAL;
     LOCK();
-    if (!G.mounted) { UNLOCK(); return -EINVAL; }
+    if (!G.mounted) { UNLOCK(); return -ENODEV; }
     uint32_t total = inodes ? G.sb.inode_count : G.sb.total_blocks;
     if (start >= total || count > total - start) { UNLOCK(); return -EINVAL; }
     const uint8_t *map = inodes ? G.ibmap : G.bmap;

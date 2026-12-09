@@ -1471,9 +1471,9 @@ static void test_inspect_snapshots(void) {
     fs_layout_snapshot_t layout, changed;
     fs_range_snapshot_t blocks, inodes;
     uint8_t states[FS_INSPECT_MAX_ITEMS], inode_states[64], baseline[256];
-    CHECK(fs_inspect_layout(&layout) == -EINVAL, "unmounted layout");
-    CHECK(fs_inspect_block_range(0, 1, states, sizeof states, &blocks) == -EINVAL &&
-          fs_inspect_inode_range(0, 1, states, sizeof states, &inodes) == -EINVAL, "unmounted ranges");
+    CHECK(fs_inspect_layout(&layout) == -ENODEV, "unmounted layout");
+    CHECK(fs_inspect_block_range(0, 1, states, sizeof states, &blocks) == -ENODEV &&
+          fs_inspect_inode_range(0, 1, states, sizeof states, &inodes) == -ENODEV, "unmounted ranges");
     CHECK(fs_format(img, 256, 64) == 0 && fs_mount(img) == 0, "inspect mount");
     CHECK(fs_inspect_layout(&layout) == 0, "inspect layout");
     fs_space_t space; CHECK(fs_statfs(&space) == 0, "inspect statfs");
@@ -1541,7 +1541,7 @@ static void test_inspect_snapshots(void) {
     if (!started) { void *result; pthread_join(worker, &result); CHECK(!result, "inspect worker result"); }
     CHECK(bad == 0, "concurrent snapshot internal consistency");
     char report[4096]; CHECK(fs_check(0, report, sizeof report) == 0, "inspect final consistency: %s", report);
-    CHECK(fs_unmount() == 0 && fs_inspect_layout(&changed) == -EINVAL, "inspect after unmount");
+    CHECK(fs_unmount() == 0 && fs_inspect_layout(&changed) == -ENODEV, "inspect after unmount");
     CHECK(fs_format(img, 8192, 128) == 0 && fs_mount(img) == 0, "inspect different layout remount");
     CHECK(fs_inspect_layout(&changed) == 0 && changed.mount_generation != layout.mount_generation && changed.total_blocks == 8192 && changed.inode_count == 128, "new generation and actual layout");
     CHECK(fs_inspect_block_range(0, FS_INSPECT_MAX_ITEMS, states, sizeof states, &blocks) == 0 && blocks.count == FS_INSPECT_MAX_ITEMS, "maximum allowed query");
@@ -1596,6 +1596,85 @@ static void test_inspect_buckets(void) {
     CHECK(fs_unmount()==0,"bucket unmount");
 }
 
+static void test_format_cursor_isolation(void) {
+    char a[600], b[600]; img_path(a,sizeof a,"t_cursor_a.img"); img_path(b,sizeof b,"t_cursor_b.img");
+    CHECK(fs_format(a,256,64)==0 && fs_mount(a)==0,"cursor A setup");
+    CHECK(write_pattern("/advance",16*FS_BLOCK_SIZE,813)==0,"advance cursor through real allocation");
+    fs_stat_t st; CHECK(fs_stat("/advance",&st)==0,"cursor file stat");
+    int fd=open(a,O_RDONLY); fs_super_t sb={0}; fs_inode_t node={0};
+    CHECK(fd>=0,"cursor A open");
+    uint32_t last=0;
+    if(fd>=0) {
+        CHECK(pread(fd,&sb,sizeof sb,0)==sizeof sb,"cursor A super");
+        CHECK(pread(fd,&node,sizeof node,(off_t)sb.inode_table_blk*FS_BLOCK_SIZE+(off_t)st.ino*FS_INODE_SIZE)==sizeof node,"cursor A inode");
+        uint32_t ptrs[FS_INDIRECT_PTRS]={0};
+        CHECK(pread(fd,ptrs,sizeof ptrs,(off_t)node.indirect*FS_BLOCK_SIZE)==sizeof ptrs,"cursor A index");
+        last=ptrs[3]; close(fd);
+    }
+    CHECK(last>sb.data_blk && last+1<256,"old cursor remains inside same-size B data region");
+    CHECK(fs_unmount()==0 && fs_format(b,256,64)==0,"format B after advancing A");
+    fd=open(b,O_RDONLY); fs_inode_t root={0};
+    CHECK(fd>=0,"cursor B open");
+    if(fd>=0) {
+        CHECK(pread(fd,&sb,sizeof sb,0)==sizeof sb,"cursor B super");
+        CHECK(pread(fd,&root,sizeof root,(off_t)sb.inode_table_blk*FS_BLOCK_SIZE+FS_ROOT_INO*FS_INODE_SIZE)==sizeof root,"cursor B root");close(fd);
+    }
+    CHECK(root.direct[0]==sb.data_blk,"new root must start at new data region");
+    CHECK(fs_mount(b)==0,"cursor B mount");
+    uint8_t states[256]; fs_range_snapshot_t range; fs_layout_snapshot_t layout;
+    CHECK(fs_inspect_block_range(0,256,states,sizeof states,&range)==0 && fs_inspect_layout(&layout)==0,"cursor B snapshots");
+    int valid=1; for(uint32_t i=0;i<256;++i) if(states[i]!=(i<=sb.data_blk))valid=0;
+    CHECK(valid && range.allocated_count==sb.data_blk+1 && layout.free_blocks==256-sb.data_blk-1 && layout.free_inodes==62 && sb.free_blocks==layout.free_blocks && sb.free_inodes==layout.free_inodes,"B bitmap and counters agree with root pointer");
+    char report[4096]; CHECK(fs_check(0,report,sizeof report)==0,"cursor B fsck: %s",report);
+    CHECK(fs_unmount()==0,"cursor B unmount");
+}
+
+typedef struct { const char *image; pthread_barrier_t barrier; int failed; } inspect_lifecycle_t;
+static void *inspect_lifecycle_worker(void *arg) {
+    inspect_lifecycle_t *ctx=arg;
+    for(unsigned i=0;i<20;++i) {
+        pthread_barrier_wait(&ctx->barrier);
+        if(fs_mount(ctx->image)) ctx->failed=1;
+        else if(fs_unmount()) ctx->failed=1;
+        pthread_barrier_wait(&ctx->barrier);
+    }
+    return NULL;
+}
+static void test_inspect_lifecycle(void) {
+    char image[600];img_path(image,sizeof image,"t_inspect_lifecycle.img");
+    CHECK(fs_format(image,128,32)==0,"lifecycle fixture");
+    inspect_lifecycle_t ctx={.image=image};
+    int rc=pthread_barrier_init(&ctx.barrier,NULL,2);
+    CHECK(rc==0,"lifecycle barrier"); if(rc)return;
+    pthread_t worker;rc=pthread_create(&worker,NULL,inspect_lifecycle_worker,&ctx);
+    CHECK(rc==0,"lifecycle thread");if(rc){pthread_barrier_destroy(&ctx.barrier);return;}
+    int bad=0;
+    for(unsigned round=0;round<20;++round) {
+        pthread_barrier_wait(&ctx.barrier);
+        for(unsigned j=0;j<40;++j) {
+            fs_layout_snapshot_t l; fs_range_snapshot_t r; fs_bucket_snapshot_t b;
+            fs_bitmap_bucket_t buckets[4]; uint8_t states[16];
+            rc=fs_inspect_layout(&l);
+            if(rc ? rc!=-ENODEV : (!l.mount_generation || l.total_blocks!=128 || l.inode_count!=32 || l.free_blocks>l.data.block_count || l.free_inodes>32))bad++;
+            for(int ino=0;ino<2;++ino) {
+                rc=ino?fs_inspect_inode_range(0,16,states,sizeof states,&r):fs_inspect_block_range(0,16,states,sizeof states,&r);
+                if(rc) {if(rc!=-ENODEV)bad++;}
+                else {unsigned used=0;for(unsigned k=0;k<16;++k){used+=states[k];if(states[k]>1)bad++;}if(!r.mount_generation || r.count!=16 || used!=r.allocated_count || used+r.free_count!=16)bad++;}
+                rc=ino?fs_inspect_inode_buckets(0,16,4,buckets,4,&b):fs_inspect_block_buckets(0,16,4,buckets,4,&b);
+                if(rc){if(rc!=-ENODEV)bad++;}
+                else {unsigned used=0;for(unsigned k=0;k<4;++k){used+=buckets[k].allocated_count;if(buckets[k].start!=k*4 || buckets[k].count!=4 || buckets[k].allocated_count+buckets[k].free_count!=4)bad++;}if(!b.mount_generation || b.bucket_count!=4 || used!=b.allocated_count || used+b.free_count!=16)bad++;}
+            }
+        }
+        pthread_barrier_wait(&ctx.barrier);
+        fs_layout_snapshot_t l; if(fs_inspect_layout(&l)!=-ENODEV)bad++;
+    }
+    pthread_join(worker,NULL);pthread_barrier_destroy(&ctx.barrier);
+    CHECK(!ctx.failed && !bad,"lifecycle snapshots return coherent success or ENODEV");
+    CHECK(fs_mount(image)==0,"lifecycle final mount");char report[4096];
+    CHECK(fs_check(0,report,sizeof report)==0,"lifecycle fsck: %s",report);
+    CHECK(fs_unmount()==0,"lifecycle final unmount");
+}
+
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
@@ -1604,6 +1683,8 @@ int main(int argc, char **argv) {
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
+    test_format_cursor_isolation();
+    test_inspect_lifecycle();
     test_inspect_buckets();
     test_inspect_cache();
     test_inspect_snapshots();
