@@ -22,6 +22,7 @@
       generation++;
       controller.abort();
       controller = new AbortController();
+      active = 0;
       queue = [];
       entries = new Map();
     }
@@ -49,7 +50,10 @@
             onChange(task.tile, pixels);
           }).catch(function () {
             if (task.generation === generation) entries.delete(task.key); // 下一轮轮询重试
-          }).finally(function () { active--; pump(); });
+          }).finally(function () {
+            if (task.generation === generation) active--;
+            pump();
+          });
         })(queue.shift());
       }
     }

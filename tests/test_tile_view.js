@@ -41,6 +41,7 @@ test('并发最多四个，切换作业后即使旧请求晚到也不接纳', as
   await flush(); assert.equal(pending.length, 4);
   loader.reset(); assert.ok(pending.every(p => p.opts.signal.aborted));
   loader.update(13, [tile(20)]);
+  await flush(); assert.equal(pending.length, 5, 'new job does not wait for four obsolete requests');
   pending.slice(0, 4).forEach(p => p.resolve(response()));
   await flush(); assert.deepEqual(accepted, []); assert.equal(pending.length, 5);
   assert.match(pending[4].url, /job=13&idx=20/);

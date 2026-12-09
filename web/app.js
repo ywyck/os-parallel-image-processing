@@ -20,6 +20,8 @@
   var baseImgKey = '';    // "job:which"
   var tileRects = [];
   var timer = null;
+  var sessionRevision = 0, loginRequest = 0, submitRequest = 0, adminRequest = 0;
+  var requests = new Set(), pollPending = null, detailPending = null, pendingImage = null;
   var viewRevision = 0, detailRequest = 0, historyRequest = 0;
   var historyPending = null, historySelection = '';
   var imageLoading = false, imageError = false;
@@ -34,7 +36,11 @@
     pixels.rgba = null;
     if (!drawPending) {
       drawPending = true;
-      requestAnimationFrame(function () { drawPending = false; drawCanvas(); });
+      var revision = viewRevision;
+      requestAnimationFrame(function () {
+        if (revision !== viewRevision) return;
+        drawPending = false; drawCanvas();
+      });
     }
   });
 
@@ -42,24 +48,37 @@
 
   /* ---------------- API ---------------- */
 
+  function currentSession(revision) { return revision === sessionRevision && !!token; }
+  function staleResponse() { return new Error('请求已失效'); }
   function api(path, opts) {
     opts = opts || {};
-    var session = token;
-    var headers = opts.headers || {};
-    if (token) headers['Authorization'] = 'Bearer ' + token;
-    return fetch(path, {
-      method: opts.method || 'GET',
-      headers: headers,
-      body: opts.body,
-      signal: opts.signal
-    }).then(function (r) {
-      if (r.status === 401) { if (session === token) logout(); throw new Error('未登录或令牌失效'); }
+    var revision = sessionRevision, session = token;
+    if (!session) return Promise.reject(staleResponse());
+    var controller = new AbortController();
+    var abort = function () { controller.abort(); };
+    if (opts.signal) {
+      if (opts.signal.aborted) controller.abort();
+      else opts.signal.addEventListener('abort', abort, { once: true });
+    }
+    requests.add(controller);
+    var headers = Object.assign({}, opts.headers || {}, { Authorization: 'Bearer ' + session });
+    return fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body,
+      signal: controller.signal }).then(function (r) {
+      if (!currentSession(revision)) throw staleResponse();
+      if (r.status === 401) { logout(); throw new Error('未登录或令牌失效'); }
       return r;
+    }).finally(function () {
+      requests.delete(controller);
+      if (opts.signal) opts.signal.removeEventListener('abort', abort);
     });
   }
 
   function apiJSON(path, opts) {
-    return api(path, opts).then(function (r) { return r.json(); });
+    var revision = sessionRevision;
+    return api(path, opts).then(function (r) { return r.json(); }).then(function (data) {
+      if (!currentSession(revision)) throw staleResponse();
+      return data;
+    });
   }
 
   /* ---------------- 登录 ---------------- */
@@ -78,31 +97,46 @@
     tick();
   }
 
-  function logout() {
+  function logout(keepStoredSession) {
+    sessionRevision++; loginRequest++; submitRequest++; adminRequest++;
+    requests.forEach(function (controller) { controller.abort(); }); requests.clear();
+    pollPending = null;
     resetCanvasView();
     resetTimeline();
     state = null; events = []; lastSeq = 0; selJob = null; selTile = null; selJobDetail = null;
     token = '';
     me = { user: '', role: '' };
-    localStorage.removeItem('oslab_token');
-    localStorage.removeItem('oslab_user');
-    localStorage.removeItem('oslab_role');
+    if (keepStoredSession !== true) {
+      localStorage.removeItem('oslab_token');
+      localStorage.removeItem('oslab_user');
+      localStorage.removeItem('oslab_role');
+    }
     if (timer) { clearInterval(timer); timer = null; }
     $('loginView').hidden = false;
     $('appView').hidden = true;
     $('btnLogout').hidden = true;
     $('whoami').textContent = '未登录';
+    $('adminPanel').hidden = true;
+    $('jobTable').querySelector('tbody').innerHTML = '';
+    ['jobCount', 'workerGrid', 'queueBox', 'queueOrder', 'metricsBox', 'storageBox', 'cacheBox',
+      'eventList', 'eventCount', 'submitMsg', 'adminMsg'].forEach(function (id) { $(id).innerHTML = ''; });
+    $('submitFile').value = ''; $('loginPass').value = '';
+    $('admBackupPath').value = ''; $('admDelay').value = ''; $('admCache').value = '';
+    drawCanvas();
   }
 
   $('loginForm').addEventListener('submit', function (e) {
     e.preventDefault();
     $('loginErr').textContent = '';
+    var request = ++loginRequest;
     var u = $('loginUser').value.trim();
     var p = $('loginPass').value;
     fetch('/api/login?user=' + encodeURIComponent(u) + '&pass=' + encodeURIComponent(p))
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
+        if (request !== loginRequest) return;
         if (!res.ok) { $('loginErr').textContent = res.j.error || '登录失败'; return; }
+        logout();
         token = res.j.token;
         me = { user: res.j.user, role: res.j.role };
         localStorage.setItem('oslab_token', token);
@@ -110,42 +144,49 @@
         localStorage.setItem('oslab_role', me.role);
         showApp();
       })
-      .catch(function (err) { $('loginErr').textContent = String(err); });
+      .catch(function (err) { if (request === loginRequest) $('loginErr').textContent = String(err); });
   });
 
   $('btnLogout').addEventListener('click', logout);
+  if (typeof window !== 'undefined') window.addEventListener('storage', function (event) {
+    if ((event.key === 'oslab_token' || event.key === null) && (localStorage.getItem('oslab_token') || '') !== token) {
+      // Do not erase a different tab's newly established session.
+      logout(true);
+    }
+  });
 
   /* ---------------- 轮询 ---------------- */
 
   function tick() {
-    var session = token;
+    if (!token || pollPending) return;
+    var revision = sessionRevision, pending = {};
+    pollPending = pending;
     apiJSON('/api/state').then(function (s) {
-      if (session !== token) return;
+      if (!currentSession(revision)) return;
       if (state && state.start_ms !== s.start_ms) {
         resetCanvasView(); selJobDetail = null; selTile = null;
-        resetTimeline();
-        lastSeq = 0; events = [];
+        resetTimeline(); lastSeq = 0; events = []; renderEvents();
       }
-      state = s;
-      renderState();
-      // History refresh must not depend on event or job-detail requests succeeding.
+      state = s; renderState();
       if (selTile !== null) loadTileHistory();
+      if (selJob !== null) refreshJobDetail();
+      refreshTimeline();
       return apiJSON('/api/events?since=' + lastSeq);
     }).then(function (e) {
-      if (session !== token) return;
-      if (e && e.events && e.events.length) {
+      if (!currentSession(revision) || !e) return;
+      if (e.events && e.events.length) {
         if (e.events.some(function (event) { return event.type === 'RESTORE_DONE'; }) && selJob !== null) {
-          resetTimeline();
-          selectJob(selJob);
+          resetTimeline(); selectJob(selJob);
         }
         events = events.concat(e.events);
         if (events.length > 400) events = events.slice(events.length - 400);
-        lastSeq = e.last_seq || lastSeq;
-        renderEvents();
       }
-      if (selJob !== null) refreshJobDetail();
-      refreshTimeline();
-    }).catch(function () { /* 网络抖动时忽略，下一轮重试 */ });
+      // A filtered response can be empty while its global cursor has advanced.
+      lastSeq = Math.max(lastSeq, e.last_seq || 0);
+      renderEvents();
+    }).catch(function () { /* 网络抖动时忽略，下一轮重试 */ }).finally(function () {
+      if (pollPending === pending) pollPending = null;
+    });
   }
 
   /* ---------------- 渲染：全局 ---------------- */
@@ -391,6 +432,9 @@
 
   function resetCanvasView() {
     viewRevision++;
+    drawPending = false;
+    if (detailPending) detailPending.controller.abort();
+    detailPending = null; detailRequest++;
     if (historyPending) historyPending.controller.abort();
     historyPending = null; historySelection = ''; historyRequest++;
     $('tileInfo').textContent = '';
@@ -398,34 +442,46 @@
     $('tileHistory').textContent = '点击画布中的图块查看它的每一次尝试。';
     $('historyStatus').textContent = '';
     tileLoader.reset();
-    if (baseImg) baseImg.onload = baseImg.onerror = null;
+    [baseImg, pendingImage].forEach(function (img) {
+      if (!img) return; img.onload = img.onerror = null; img.src = '';
+    });
+    pendingImage = null;
     baseImg = null; baseImgKey = ''; imageLoading = false; imageError = false;
     tileRects = [];
+    ['tileBefore', 'tileAfter'].forEach(function (id) {
+      var cv = $(id); cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+    });
+    $('tilePreview').hidden = true; $('tilePixelStatus').textContent = '';
+    $('tileStorageLink').hidden = true; $('tileStorageLink').href = '';
   }
 
   function refreshJobDetail() {
+    if (selJob === null || !token || detailPending) return;
     var id = selJob, revision = viewRevision, request = ++detailRequest;
-    return apiJSON('/api/job?id=' + id).then(function (d) {
+    var pending = { controller: new AbortController() }; detailPending = pending;
+    return apiJSON('/api/job?id=' + id, { signal: pending.controller.signal }).then(function (d) {
       if (revision !== viewRevision || id !== selJob || request !== detailRequest) return;
-      if (d.error) { selJobDetail = null; drawCanvas(); return; }
+      if (d.error || !d.job || d.job.id !== id) { selJobDetail = null; drawCanvas(); return; }
       selJobDetail = d;
       tileLoader.update(id, d.tiles);
       drawCanvas();
-    }).catch(function () {});
+    }).catch(function () {}).finally(function () {
+      if (detailPending === pending) detailPending = null;
+    });
   }
 
   function loadInputImage() {
     if (!selJobDetail || imageLoading || baseImgKey === String(selJob)) return;
     var id = selJob, revision = viewRevision, img = new Image();
-    imageLoading = true;
+    pendingImage = img; imageLoading = true;
     img.onload = function () {
       if (revision !== viewRevision || id !== selJob) return;
-      baseImg = img; baseImgKey = String(id); imageLoading = false; imageError = false;
+      pendingImage = null; baseImg = img; baseImgKey = String(id); imageLoading = false; imageError = false;
       drawCanvas();
     };
     img.onerror = function () {
       if (revision !== viewRevision) return;
-      imageLoading = false; imageError = true;
+      pendingImage = null; imageLoading = false; imageError = true;
     };
     img.src = '/api/image?job=' + id + '&which=0&token=' + encodeURIComponent(token);
   }
@@ -449,7 +505,8 @@
     if (!d || !d.job) {
       emptyCanvas(input, '请选择一个作业'); emptyCanvas(result, '请选择一个作业');
       $('canvasInfo').textContent = '请选择一个作业'; $('pixelProgress').textContent = '';
-      $('tilePreview').hidden = true; tileRects = []; return;
+      $('tilePreview').hidden = true; $('canvasStatus').textContent = '';
+      $('tileStorageLink').hidden = true; tileRects = []; return;
     }
     var j = d.job, scale = Math.min(720 / j.w, 460 / j.h, 1.5);
     var W = Math.max(1, Math.round(j.w * scale)), H = Math.max(1, Math.round(j.h * scale));
@@ -620,32 +677,43 @@
 
   $('submitForm').addEventListener('submit', function (e) {
     e.preventDefault();
+    if (!token) return;
+    var revision = sessionRevision, request = ++submitRequest;
     var f = $('submitFile').files[0];
     if (!f) { $('submitMsg').textContent = '请先选择图像文件'; return; }
     var op = $('submitOp').value;
     var pr = $('submitPrio').value;
     $('submitMsg').textContent = '上传中…';
     f.arrayBuffer().then(function (buf) {
+      if (!currentSession(revision) || request !== submitRequest) throw staleResponse();
       return api('/api/submit?op=' + op + '&priority=' + pr, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: buf
       });
     }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!currentSession(revision) || request !== submitRequest) return;
       if (j.error) { $('submitMsg').textContent = '提交失败：' + j.error; return; }
       $('submitMsg').textContent = '已提交，作业号 ' + j.job_id;
       selectJob(j.job_id);
       tick();
-    }).catch(function (err) { $('submitMsg').textContent = '提交失败：' + err; });
+    }).catch(function (err) {
+      if (currentSession(revision) && request === submitRequest) $('submitMsg').textContent = '提交失败：' + err;
+    });
   });
 
   function adminCall(query, okMsg) {
+    if (!token || me.role !== 'admin') return;
+    var revision = sessionRevision, request = ++adminRequest;
     $('adminMsg').textContent = '执行中…';
-    api('/api/admin?cmd=' + query).then(function (r) { return r.json(); }).then(function (j) {
+    apiJSON('/api/admin?cmd=' + query).then(function (j) {
+      if (!currentSession(revision)) return;
       if (!j.error && query.indexOf('restore&') === 0 && selJob !== null) selectJob(selJob);
-      $('adminMsg').textContent = j.error ? ('失败：' + j.error) : (okMsg || j.msg || '完成');
+      if (request === adminRequest) $('adminMsg').textContent = j.error ? ('失败：' + j.error) : (okMsg || j.msg || '完成');
       tick();
-    }).catch(function (err) { $('adminMsg').textContent = '失败：' + err; });
+    }).catch(function (err) {
+      if (currentSession(revision) && request === adminRequest) $('adminMsg').textContent = '失败：' + err;
+    });
   }
 
   $('admApply').addEventListener('click', function () {
@@ -672,7 +740,10 @@
       user: localStorage.getItem('oslab_user') || '',
       role: localStorage.getItem('oslab_role') || 'user'
     };
-    apiJSON('/api/state').then(function () { showApp(); }).catch(function () { logout(); });
+    var startupRevision = sessionRevision;
+    apiJSON('/api/state').then(function () {
+      if (currentSession(startupRevision)) showApp();
+    }).catch(function () { if (currentSession(startupRevision)) logout(); });
   } else {
     logout();
   }
