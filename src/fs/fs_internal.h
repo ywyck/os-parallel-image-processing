@@ -76,5 +76,6 @@ void bc_invalidate_all(void);
 int  bc_resize(uint32_t capacity);
 void bc_get_stats(fs_cache_stats_t *st);
 void bc_reset_stats(void);
+void bc_inspect_cache(uint32_t head_limit, uint32_t tail_limit, fs_cache_snapshot_t *out);
 
 #endif /* OSLAB_FS_INTERNAL_H */

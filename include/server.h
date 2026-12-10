@@ -281,6 +281,7 @@ int       q_count_priority(int priority);
 
 enum { P2_PATH, P2_START, P2_LIMIT, P2_GEN, P2_COUNTS, P2_LEVEL, P2_CHILD, P2_COUNT, P2_INODE, P2_IGEN, P2_OFFSET, P2_LOGICAL, P2_JOB, P2_TILE, P2_FIELDS };
 typedef struct { uint32_t seen; uint64_t values[P2_FIELDS]; char path[512]; char level[20]; } fs_p2_request_t;
+int srv_fs_cache_json(buf_t *out,uint32_t head,uint32_t tail,int expected,uint64_t generation);
 int srv_fs_p2_json(buf_t *out, int kind, const fs_p2_request_t *request);
 void persist_job_dir(uint32_t id, char *out, size_t n);
 void persist_tile_path(uint32_t id, uint32_t idx, char *out, size_t n);

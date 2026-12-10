@@ -2335,3 +2335,15 @@ const char *fs_strerror(int err) {
     if (err >= 0) return "成功";
     return strerror(-err);
 }
+
+int fs_inspect_cache(uint32_t head_limit, uint32_t tail_limit, fs_cache_snapshot_t *out) {
+    if(!out || head_limit>128 || tail_limit>128)return -EINVAL;
+    LOCK();
+    if(!G.mounted){UNLOCK();return -ENODEV;}
+    fs_cache_snapshot_t result={0};
+    result.mount_generation=G.mount_gen;
+    result.snapshot_ms=now_ms();
+    bc_inspect_cache(head_limit,tail_limit,&result);
+    *out=result;
+    UNLOCK();return 0;
+}

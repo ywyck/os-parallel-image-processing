@@ -1789,6 +1789,51 @@ static void test_inspect_metadata(void) {
     CHECK(fs_cache_configure(64)==0 && fs_unmount()==0,"P2 cleanup");
 }
 
+
+static void test_cache_snapshot(void) {
+    char img[600];img_path(img,sizeof img,"t_p3.img");
+    fs_cache_snapshot_t a,b;uint8_t block[FS_BLOCK_SIZE];uint32_t order[16];
+    CHECK(fs_inspect_cache(1,1,&a)==-ENODEV,"P3 unmounted");
+    CHECK(fs_format(img,128,32)==0 && fs_mount(img)==0,"P3 mount");
+    CHECK(fs_cache_configure(8)==0 && fs_cache_clear()==0,"P3 prepare");
+    fs_cache_reset_stats();
+    CHECK(fs_inspect_cache(16,16,&a)==0 && !a.total && a.stats_generation,"P3 empty");
+    for(unsigned i=0;i<8;++i){
+        CHECK(bc_read_kind(i,block,i%3)==0,"P3 seed real cache");
+        CHECK(fs_inspect_cache(3,3,&b)==0 && b.total==i+1,"P3 partial/full occupancy");
+    }
+    CHECK(bc_read_kind(0,block,BC_METADATA)==0 && bc_write(0,block)==0,"P3 read hit and write");
+    size_t total=bc_order(order,16);fs_cache_stats_t before={0},after={0};bc_get_stats(&before);
+    void *disk_before=NULL,*disk_after=NULL;size_t bytes_before=0,bytes_after=0;
+    CHECK(read_host_file(img,&disk_before,&bytes_before)==0,"P3 disk before");
+    unsigned limits[][2]={{0,0},{0,3},{3,0},{3,3},{128,128}};
+    for(unsigned k=0;k<5;++k){
+        CHECK(fs_inspect_cache(limits[k][0],limits[k][1],&b)==0,"P3 snapshot");
+        CHECK(b.total==total && b.head_count+b.tail_count+b.omitted==total && !memcmp(b.head,order,b.head_count*sizeof *order) && !memcmp(b.tail,order+total-b.tail_count,b.tail_count*sizeof *order),"P3 exact head/tail order");
+    }
+    CHECK(read_host_file(img,&disk_after,&bytes_after)==0 && bytes_before==bytes_after && !memcmp(disk_before,disk_after,bytes_before),"P3 disk unchanged");
+    free(disk_before);free(disk_after);
+    bc_get_stats(&after);uint32_t order2[16];
+    CHECK(!memcmp(&before,&after,sizeof before) && bc_order(order2,16)==total && !memcmp(order,order2,total*sizeof *order),"P3 no cache effects");
+    CHECK(b.stats.hits==1 && b.stats.misses==8 && b.stats.writes==1 && b.stats.accesses==10,"P3 writes excluded from reads");
+    CHECK(fs_inspect_cache(129,0,&b)==-EINVAL && fs_inspect_cache(0,0,NULL)==-EINVAL,"P3 invalid");
+    uint64_t generation=b.stats_generation;
+    CHECK(fs_cache_configure(2)==0 && fs_inspect_cache(128,128,&b)==0 && b.total==2 && b.stats.evictions==6 && b.stats_generation==generation,"P3 shrink");
+    CHECK(fs_cache_clear()==0 && fs_inspect_cache(1,1,&b)==0 && !b.total && b.stats_generation==generation,"P3 clear generation");
+    fs_cache_reset_stats();CHECK(fs_inspect_cache(1,1,&b)==0 && b.stats_generation!=generation && !b.stats.accesses,"P3 reset generation");
+    CHECK(fs_cache_configure(0)==0 && bc_read(0,block)==0 && fs_inspect_cache(128,128,&b)==0 && !b.total && !b.stats.capacity && b.stats.misses==1,"P3 disabled");
+#ifdef __linux__
+    g_pread_fail_after=0;
+    CHECK(bc_read(0,block)==-EIO && fs_inspect_cache(0,0,&b)==0 && b.stats.read_errors==1 && b.stats.backend_reads==2,"P3 backend error accounting");
+    g_pread_fail_after=-1;
+#endif
+    CHECK(fs_cache_configure(8)==0,"P3 concurrent configure");
+    pthread_t worker;int rc=pthread_create(&worker,NULL,inspect_business,NULL);CHECK(!rc,"P3 worker");
+    if(!rc){int valid=1;for(unsigned i=0;i<100;++i){if(fs_inspect_cache(128,128,&b) || !b.stats_generation || b.stats.class_reads[0]+b.stats.class_reads[1]+b.stats.class_reads[2]!=b.stats.hits+b.stats.misses || b.total!=b.stats.used || b.total>b.stats.capacity || b.head_count+b.tail_count+b.omitted!=b.total || b.stats.accesses!=b.stats.hits+b.stats.misses+b.stats.writes)valid=0;}void *result=NULL;pthread_join(worker,&result);CHECK(valid && !result,"P3 concurrent invariants");}
+    CHECK(fs_unmount()==0 && fs_mount(img)==0 && fs_inspect_cache(1,1,&b)==0 && b.mount_generation!=a.mount_generation,"P3 remount");
+    CHECK(fs_unmount()==0,"P3 cleanup");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); /* 行缓冲：异常退出也能看到进度 */
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -1796,6 +1841,7 @@ int main(int argc, char **argv) {
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
     test_format_cursor_isolation();
+    test_cache_snapshot();
     test_inspect_metadata();
     test_inspect_lifecycle();
     test_inspect_buckets();

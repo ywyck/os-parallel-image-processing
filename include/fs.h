@@ -244,6 +244,16 @@ typedef struct {
     uint64_t class_reads[3], class_hits[3], class_misses[3];
 } fs_cache_stats_t;
 
+/* Atomic, caller-owned observation; limits 0..128, negative errno on failure.
+ * snapshot_ms is monotonic; outputs unchanged on failure. No cache mutation. */
+typedef struct {
+    uint64_t mount_generation, stats_generation, snapshot_ms;
+    fs_cache_stats_t stats;
+    uint32_t total, head_count, tail_count, omitted;
+    uint32_t head[128], tail[128]; /* Both windows in global MRU -> LRU order. */
+} fs_cache_snapshot_t;
+int fs_inspect_cache(uint32_t head_limit, uint32_t tail_limit, fs_cache_snapshot_t *out);
+
 /** 配置缓存容量（块数）；0 表示关闭缓存。 */
 int  fs_cache_configure(uint32_t capacity_blocks);
 int  fs_cache_get_stats(fs_cache_stats_t *st);

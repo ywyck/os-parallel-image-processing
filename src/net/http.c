@@ -228,6 +228,7 @@ static void fs_p2_route(int fd,const req_t *r,int kind) {
     uint32_t allowed=PB(P2_GEN),required=0;
     if(kind!=4){allowed|=PB(P2_PATH);required|=PB(P2_PATH);}
     if(kind==0)allowed|=PB(P2_START)|PB(P2_LIMIT);
+    if(kind==0 || kind==1)allowed|=PB(P2_INODE)|PB(P2_IGEN);
     if(kind==1)allowed|=PB(P2_COUNTS);
     if(kind==2){allowed|=PB(P2_LEVEL)|PB(P2_CHILD)|PB(P2_START)|PB(P2_COUNT)|PB(P2_INODE)|PB(P2_IGEN);required|=PB(P2_LEVEL)|PB(P2_START)|PB(P2_COUNT);}
     if(kind==3)allowed|=PB(P2_OFFSET)|PB(P2_LOGICAL)|PB(P2_COUNT)|PB(P2_INODE)|PB(P2_IGEN);
@@ -264,9 +265,31 @@ static void fs_p2_route(int fd,const req_t *r,int kind) {
 #undef PB
 }
 
+static void fs_cache_route(int fd,const req_t *r) {
+    uint64_t values[]={16,16,0};unsigned seen=0;int bad=r->fs_bad_query;
+    char query[sizeof r->query];str_copy(query,sizeof query,r->query);
+    for(char *p=query;*p && !bad;){
+        char *next=strchr(p,'&');if(next){*next++=0;if(!*next)bad=1;}
+        char *eq=strchr(p,'=');if(!eq){bad=1;break;}*eq++=0;
+        unsigned k=!strcmp(p,"head_limit")?0:!strcmp(p,"tail_limit")?1:!strcmp(p,"generation")?2:3;
+        if(k==3 || (seen&(1u<<k))){bad=1;break;}seen|=1u<<k;
+        if(fs_uint(eq,k==2?UINT64_MAX:UINT32_MAX,&values[k]))bad=1;
+        if(!next)break;
+        p=next;
+    }
+    if(bad || values[0]>128 || values[1]>128){send_err(fd,400,"Bad Request","Invalid cache query");return;}
+    buf_t out;buf_init(&out);int rc=srv_fs_cache_json(&out,(uint32_t)values[0],(uint32_t)values[1],!!(seen&4),values[2]);
+    if(!rc)send_json(fd,200,"OK",&out);
+    else if(rc==-ENODEV)send_err(fd,503,"Service Unavailable","Filesystem unavailable");
+    else if(rc==-ESTALE)send_err(fd,409,"Conflict","Generation mismatch");
+    else send_err(fd,500,"Internal Server Error","Cache snapshot failed");
+    buf_free(&out);
+}
+
 static void fs_route(int fd, const req_t *r, int role) {
     if (role != ROLE_ADMIN) { send_err(fd,403,"Forbidden","需要管理员权限"); return; }
     if (strcmp(r->method,"GET")) { send_err(fd,405,"Method Not Allowed","仅允许 GET"); return; }
+    if(!strcmp(r->path,"/api/fs/cache")){fs_cache_route(fd,r);return;}
     const char *p2_routes[]={"/api/fs/directory","/api/fs/inode","/api/fs/index","/api/fs/mapping","/api/fs/job-storage"};
     for(int i=0;i<5;++i)if(!strcmp(r->path,p2_routes[i])){fs_p2_route(fd,r,i);return;}
     int overview = !strcmp(r->path,"/api/fs/overview");

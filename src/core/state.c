@@ -794,7 +794,7 @@ void srv_state_json(buf_t *out) {
     fs_cache_stats_t cs;
     memset(&cs, 0, sizeof cs);
     fs_cache_get_stats(&cs);
-    double hr = cs.accesses ? (double)cs.hits / (double)cs.accesses : 0.0;
+    double hr = (cs.hits+cs.misses) ? (double)cs.hits / (double)(cs.hits+cs.misses) : 0.0;
     buf_printf(out,
                "  \"cache\": {\"capacity\": %u, \"used\": %u, \"accesses\": %llu, \"hits\": %llu"
                ", \"misses\": %llu, \"evictions\": %llu, \"writes\": %llu, \"hit_rate\": %.4f},\n",
@@ -1057,7 +1057,7 @@ void srv_summary_text(buf_t *out, const char *user, int role) {
     buf_printf(out, "[LRU 块缓存] 容量=%u 已用=%u 命中=%llu 未命中=%llu 淘汰=%llu 命中率=%.1f%%\n",
                cs.capacity, cs.used, (unsigned long long)cs.hits, (unsigned long long)cs.misses,
                (unsigned long long)cs.evictions,
-               cs.accesses ? 100.0 * (double)cs.hits / (double)cs.accesses : 0.0);
+               (cs.hits+cs.misses) ? 100.0 * (double)cs.hits / (double)(cs.hits+cs.misses) : 0.0);
 
     pthread_mutex_unlock(&s->lock);
 }
@@ -1478,5 +1478,29 @@ int srv_fs_p2_json(buf_t *out,int kind,const fs_p2_request_t *q) {
     P2_PRINT("}");
 #undef P2_PTR
 #undef P2_PRINT
+    return 0;
+}
+
+
+int srv_fs_cache_json(buf_t *out,uint32_t head,uint32_t tail,int expected,uint64_t generation) {
+    fs_cache_snapshot_t n;
+    int rc=fs_inspect_cache(head,tail,&n);
+    if(rc)return rc;
+    if(expected && generation!=n.mount_generation)return -ESTALE;
+    fs_cache_stats_t *s=&n.stats;
+#define CP(...) do {rc=buf_printf(out,__VA_ARGS__);if(rc)return rc;} while(0)
+#define COUNT(key,value) CP(",\"" key "\":\"%llu\"",(unsigned long long)(value))
+    CP("{\"schema_version\":1,\"mount_generation\":\"%llu\",\"stats_generation\":\"%llu\",\"snapshot_ms\":%llu,\"policy\":\"LRU\",\"write_policy\":\"write_through\",\"write_allocate\":true,\"enabled\":%s,\"block_size\":%u,\"capacity\":%u,\"used\":%u,\"occupancy_rate\":",(unsigned long long)n.mount_generation,(unsigned long long)n.stats_generation,(unsigned long long)n.snapshot_ms,s->capacity?"true":"false",FS_BLOCK_SIZE,s->capacity,s->used);
+    if(s->capacity)CP("%.12f",(double)s->used/s->capacity);else CP("null");
+    COUNT("accesses",s->accesses);COUNT("reads",s->hits+s->misses);COUNT("hits",s->hits);COUNT("misses",s->misses);COUNT("writes",s->writes);
+    COUNT("evictions",s->evictions);COUNT("backend_reads",s->backend_reads);COUNT("backend_writes",s->backend_writes);COUNT("read_errors",s->read_errors);COUNT("write_errors",s->write_errors);
+    CP(",\"hit_rate\":");if(s->hits+s->misses)CP("%.12f",(double)s->hits/(s->hits+s->misses));else CP("null");
+    CP(",\"classes\":{");const char *names[]={"other","metadata","data"};
+    for(unsigned i=0;i<3;++i){CP("%s\"%s\":{\"reads\":\"%llu\"",i?",":"",names[i],(unsigned long long)s->class_reads[i]);COUNT("hits",s->class_hits[i]);COUNT("misses",s->class_misses[i]);CP(",\"hit_rate\":");if(s->class_reads[i])CP("%.12f",(double)s->class_hits[i]/s->class_reads[i]);else CP("null");CP("}");}
+    CP("},\"queue\":{\"order\":\"MRU_to_LRU\",\"total\":%u,\"omitted\":%u,\"head\":[",n.total,n.omitted);
+    for(uint32_t i=0;i<n.head_count;++i)CP("%s%u",i?",":"",n.head[i]);
+    CP("],\"tail\":[");for(uint32_t i=0;i<n.tail_count;++i)CP("%s%u",i?",":"",n.tail[i]);CP("]}}");
+#undef COUNT
+#undef CP
     return 0;
 }

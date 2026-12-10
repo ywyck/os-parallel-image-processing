@@ -114,6 +114,12 @@ def p2_tests(base, admin, user, job=None, tile=0):
     assert mapping["mappings"][0]["physical_block"] == root["direct"][0]
     get("inode", "path=/&generation=0", 409)
     get("inode", "path=/&generation=" + str(int(root["mount_generation"])+1), 409)
+    for route in ("inode", "directory"):
+        identity=f'&inode={root["inode"]}&inode_generation={root["inode_generation"]}'
+        get(route,"path=/"+identity)
+        get(route,"path=/&inode=4294967295&inode_generation=1",409)
+        get(route,"path=/&inode=1",400)
+        get(route,"path=/&inode_generation=1",400)
     ident = f'&inode={root["inode"]}&inode_generation={root["inode_generation"]}'
     get("mapping", "path=/&offset=0" + ident)
     get("mapping", "path=/&offset=0&inode=4294967295&inode_generation=1", 409)
@@ -155,17 +161,72 @@ def p2_tests(base, admin, user, job=None, tile=0):
         p2_validate(mock); assert mock.keys() == sample.keys(), name
 
 
+def cache_validate(x):
+    for k in ("mount_generation", "stats_generation", "accesses", "reads", "hits", "misses", "writes", "evictions", "backend_reads", "backend_writes", "read_errors", "write_errors"):
+        assert isinstance(x[k], str) and x[k].isdigit(), k
+    assert x["used"] <= x["capacity"] and x["enabled"] == (x["capacity"] > 0)
+    assert int(x["reads"]) == int(x["hits"]) + int(x["misses"])
+    assert int(x["accesses"]) == int(x["reads"]) + int(x["writes"])
+    assert x["policy"] == "LRU" and x["write_policy"] == "write_through"
+    for k in ("reads", "hits", "misses"):
+        assert sum(int(v[k]) for v in x["classes"].values()) == int(x[k])
+    for obj in [x] + list(x["classes"].values()):
+        reads = int(obj["reads"])
+        assert (obj["hit_rate"] is None) if not reads else abs(obj["hit_rate"] - int(obj["hits"])/reads) < 1e-10
+    assert (x["occupancy_rate"] is None) if not x["capacity"] else abs(x["occupancy_rate"]-x["used"]/x["capacity"]) < 1e-10
+    q=x["queue"]; items=q["head"]+q["tail"]
+    assert q["order"] == "MRU_to_LRU" and q["total"] == x["used"] == len(items)+q["omitted"]
+    assert len(set(items)) == len(items)
+
+
+def cache_tests(base, admin, user):
+    url="/api/fs/cache"
+    request(base,url,status=401);request(base,url,user,status=403)
+    request(base,url,admin,method="POST",status=405)
+    a=request(base,url,admin);cache_validate(a)
+    for query in ("head_limit=129", "tail_limit=-1", "head_limit=1.0", "head_limit=%31", "head_limit=", "head_limit=1&head_limit=2", "foo=1", "generation=18446744073709551616", "head_limit=0&"):
+        request(base,url+"?"+query,admin,status=400)
+    request(base,url+"?generation=0",admin,status=409)
+    request(base,url+"?generation="+a["mount_generation"],admin)
+    for h,t in ((0,0),(128,128),(3,2)):
+        b=request(base,url+f"?head_limit={h}&tail_limit={t}",admin);cache_validate(b)
+        assert len(b["queue"]["head"])<=h and len(b["queue"]["tail"])<=t
+    b=request(base,url,admin)
+    assert {k:v for k,v in a.items() if k!="snapshot_ms"} == {k:v for k,v in b.items() if k!="snapshot_ms"}
+    for name in ("fs-cache", "fs-cache-disabled", "fs-cache-no-reads"):
+        mock=json.loads(Path("docs/mock",name+".json").read_text(encoding="utf-8"));cache_validate(mock);assert mock.keys()==a.keys()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
+    parser.add_argument("--cache-baseline")
+    parser.add_argument("--pending-job", type=int)
     parser.add_argument("--job", type=int)
     parser.add_argument("--tile", type=int, default=0)
     args = parser.parse_args()
     base = args.base.rstrip("/")
     admin = request(base, "/api/login?user=admin&pass=admin123")["token"]
     user = request(base, "/api/login?user=alice&pass=alice123")["token"]
+    if args.pending_job is not None:
+        try:
+            assert request(base,"/api/state",admin)["paused"] is True
+            location=request(base,f"/api/fs/job-storage?job={args.pending_job}",admin)
+            assert location["type"] == "directory"
+            request(base,f"/api/fs/job-storage?job={args.pending_job}&tile=0",admin,status=404)
+            if args.cache_baseline:
+                Path(args.cache_baseline).write_text(json.dumps(request(base,"/api/fs/cache",admin)))
+            print("Filesystem uncommitted tile HTTP test passed")
+        finally:
+            request(base,"/api/admin?cmd=resume",admin)
+        return
     if args.job is not None:
         p2_tests(base, admin, user, args.job, args.tile)
+        if args.cache_baseline:
+            before=json.loads(Path(args.cache_baseline).read_text())
+            after=request(base,"/api/fs/cache",admin);cache_validate(after)
+            assert before["mount_generation"]==after["mount_generation"] and before["stats_generation"]==after["stats_generation"]
+            assert int(after["accesses"])>int(before["accesses"]) and int(after["writes"])>int(before["writes"])
         print("Filesystem P2 committed-job HTTP tests passed")
         return
     overview = request(base, "/api/fs/overview", admin)
@@ -206,6 +267,7 @@ def main():
     for _ in range(10):
         validate(request(base, "/api/fs/overview", admin))
     p2_tests(base, admin, user)
+    cache_tests(base, admin, user)
     print("Filesystem HTTP tests passed")
 
 

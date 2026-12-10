@@ -335,3 +335,101 @@ double root120 entry0=121 and child121 entry0=122. Other pointers are zero, so 4
 and 3 index blocks are allocated. Index mocks show only entries0..1; mapping shows
 logical1036 via120 ->121 ->122. Stored checksum0 is illustrative metadata, not a claim
 that this document computed or verified the data CRC. There is no live monitoring claim.
+
+
+## P3 / V4 — Real cache observability (Schema 1)
+
+P1/P2 responses remain compatible. P2 inode and directory now also accept paired
+`inode` + `inode_generation`: missing half is 400, mismatch is 409; omission remains
+valid. This checks lifetime identity, not a content version.
+
+### API and fields
+
+Administrator GET `/api/fs/cache` accepts only `head_limit=16`, `tail_limit=16`
+(each 0..128) and optional uint64 decimal `generation`. Strict unencoded decimal
+parsing rejects duplicates, unknown keys, empty values, negative/fractional/overflowing
+numbers and trailing separators. Explicit generation=0 is compared, not ignored.
+Errors: 400 invalid parameters, 401 unauthenticated, 403 forbidden, 405 wrong method,
+409 generation mismatch, 503 unmounted, 500 internal failure; existing error JSON applies.
+
+Response fields:
+
+| Fields | Type and meaning |
+| --- | --- |
+| schema_version | number, 1 |
+| mount_generation, stats_generation | decimal uint64 strings |
+| snapshot_ms | monotonic milliseconds, not Unix time |
+| policy, write_policy, write_allocate | LRU, write_through, true |
+| enabled, block_size, capacity, used | boolean capacity>0; byte/block/block units |
+| occupancy_rate | used/capacity; null if disabled |
+| accesses, reads, hits, misses, writes, evictions | decimal uint64 strings |
+| backend_reads, backend_writes, read_errors, write_errors | decimal uint64 strings |
+| hit_rate | hits/(hits+misses); null if no reads |
+| classes | metadata/data/other, each reads/hits/misses strings and nullable hit_rate |
+| queue | order=MRU_to_LRU, total, head/tail arrays of physical blocks, omitted |
+
+reads=hits+misses; accesses=reads+writes. Class reads/hits/misses each sum to their
+respective global counter. Queue head+tail+omitted=used, with no overlapping positions;
+both windows run MRU to LRU. A short queue gives priority to the head window. Blocks
+have no inferred type, owner or access timestamp. Backend counts are block requests,
+not physical disk I/O. Evictions include pressure/shrink removals, not clear/invalidation.
+Write allocation is the normal successful-write strategy, not guaranteed when disabled
+or allocation fails. All snapshots copy under G.lock; serialization happens afterward.
+At most 128 nodes are traversed from each end, never the entire queue.
+
+```c
+typedef struct {
+    uint64_t mount_generation, stats_generation, snapshot_ms;
+    fs_cache_stats_t stats;
+    uint32_t total, head_count, tail_count, omitted;
+    uint32_t head[128], tail[128];
+} fs_cache_snapshot_t;
+int fs_inspect_cache(uint32_t head_limit, uint32_t tail_limit,
+                     fs_cache_snapshot_t *out);
+```
+
+Caller owns output; invalid arguments return -EINVAL, unmounted returns -ENODEV,
+with output unchanged. No cache data/order/counters/capacity or disk writes occur.
+CPU, locking and serialization still cost work. Existing lock order remains unchanged.
+Initialization/reset increments stats_generation; clear/resize does not. Generations
+are in memory, not globally unique across processes. Existing /api/state keeps numeric
+hit_rate and zero for no samples; its denominator and CLI denominator are now reads.
+The new endpoint uses null for no samples.
+
+### Polling and trends
+
+Poll about once per second while visible, stop when hidden or on another page, and
+never overlap requests. Compute deltas with BigInt only when both generations match,
+B.snapshot_ms>A.snapshot_ms and counters have not decreased. Interval hit rate is
+(delta_hits)/(delta_hits+delta_misses), null for zero interval reads. Evictions,
+backend and class deltas use the same rules. Convert safely only for ratios; do not use
+cumulative hit rate as interval hit rate. Reset the baseline on restart/generation
+changes/counter rollback. Disappearance from a queue window does not prove eviction.
+Show omitted count, and never substitute Mock data for failed live requests.
+
+Existing capacity control remains `/api/admin?cmd=cache&blocks=<count>` with administrator
+authentication; capacity 0 disables the custom cache. Read the new snapshot afterward;
+shrink can increase evictions. The existing route uses permissive qget_int parsing,
+including conversion to uint32; this pre-existing parameter-safety issue is reported,
+not changed here. No new resize/reset/clear endpoint is introduced.
+
+### Offline N4 benchmark
+
+`tools/bench_cache.c` uses Sequential (64 files, 8 blocks each, two file-major passes),
+Interleaved (64 files, block-major interleaving, two passes), and Hotspot (8 files,
+four passes). Capacities are 0,8,16,32,64,128,256,512,1024,2048 blocks of 4096 bytes.
+Each trial clears the custom cache and resets counters; default 3 trials (accepted
+range 3..1000). Linux page cache is uncontrolled. Timing includes content validation
+and inode reads. No workload or benchmark accounting was changed.
+
+CSV columns are scenario,policy,capacity_blocks,capacity_bytes,trial,reads,writes,hits,
+misses,hit_rate,evictions,backend_reads,backend_writes,metadata_reads,metadata_hits,
+metadata_hit_rate,data_reads,data_hits,data_hit_rate,elapsed_us,errors. Existing tool
+checks generate and retain `build/test_tmp/cache.csv` using --trials 3. D can plot
+capacity versus read hit rate/backend requests from that real generated file, grouping
+by workload and trial; this is a reproducible offline experiment, not live telemetry.
+No CSV results were fabricated or experiments rerun for this change; fewer backend
+requests do not imply measured physical I/O or elapsed-time improvements.
+
+Three illustrative fixtures: fs-cache.json (read/write samples), fs-cache-disabled.json
+(capacity zero), fs-cache-no-reads.json (enabled, no read samples). They are not live data.
