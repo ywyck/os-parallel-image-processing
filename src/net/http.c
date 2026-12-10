@@ -204,9 +204,71 @@ static int fs_uint(const char *value, uint64_t limit, uint64_t *out) {
     }
     *out=n; return 0;
 }
+
+static int p2_hex(unsigned char c) {
+    if(c>='0' && c<='9')return c-'0';
+    if(c>='a' && c<='f')return c-'a'+10;
+    if(c>='A' && c<='F')return c-'A'+10;
+    return -1;
+}
+static int p2_path_decode(const char *src,char *out,size_t capacity) {
+    size_t n=0;
+    while(*src){unsigned char c=(unsigned char)*src++;
+        if(c=='%'){if(!src[0] || !src[1])return -EINVAL;
+    int a=p2_hex(src[0]),b=p2_hex(src[1]);if(a<0 || b<0)return -EINVAL;
+    c=(unsigned char)(a*16+b);src+=2;}
+        else if(c=='+')return -EINVAL;
+        if(c<32 || c==127 || n+1>=capacity)return -EINVAL;
+    out[n++]=(char)c;
+    }out[n]=0;return n && out[0]=='/'?0:-EINVAL;
+}
+static void fs_p2_route(int fd,const req_t *r,int kind) {
+    const char *keys[]={"path","start","limit","generation","include_counts","level","child","count","inode","inode_generation","offset","logical_start","job","tile"};
+#define PB(x) (1u<<(x))
+    uint32_t allowed=PB(P2_GEN),required=0;
+    if(kind!=4){allowed|=PB(P2_PATH);required|=PB(P2_PATH);}
+    if(kind==0)allowed|=PB(P2_START)|PB(P2_LIMIT);
+    if(kind==1)allowed|=PB(P2_COUNTS);
+    if(kind==2){allowed|=PB(P2_LEVEL)|PB(P2_CHILD)|PB(P2_START)|PB(P2_COUNT)|PB(P2_INODE)|PB(P2_IGEN);required|=PB(P2_LEVEL)|PB(P2_START)|PB(P2_COUNT);}
+    if(kind==3)allowed|=PB(P2_OFFSET)|PB(P2_LOGICAL)|PB(P2_COUNT)|PB(P2_INODE)|PB(P2_IGEN);
+    if(kind==4){allowed|=PB(P2_JOB)|PB(P2_TILE);required|=PB(P2_JOB);}
+    fs_p2_request_t q={0};q.values[P2_LIMIT]=128;int bad=r->fs_bad_query;
+    char query[sizeof r->query];str_copy(query,sizeof query,r->query);
+    for(char *p=query;*p && !bad;){char *next=strchr(p,'&');if(next){*next++=0;if(!*next)bad=1;}
+        char *eq=strchr(p,'=');if(!eq){bad=1;break;}*eq++=0;unsigned k;
+        for(k=0;k<P2_FIELDS;++k)if(!strcmp(p,keys[k]))break;
+        if(k==P2_FIELDS || !(allowed&PB(k)) || (q.seen&PB(k))){bad=1;break;}q.seen|=PB(k);
+        if(k==P2_PATH)bad|=!!p2_path_decode(eq,q.path,sizeof q.path);
+        else if(k==P2_LEVEL){if(strcmp(eq,"single") && strcmp(eq,"double_root") && strcmp(eq,"double_child"))bad=1;else str_copy(q.level,sizeof q.level,eq);}
+        else if(fs_uint(eq,(k==P2_GEN || k==P2_IGEN || k==P2_OFFSET || k==P2_LOGICAL)?UINT64_MAX:UINT32_MAX,&q.values[k]))bad=1;
+        if(!next)break;
+        p=next;
+    }
+    if((q.seen&required)!=required)bad=1;
+    if(!!(q.seen&PB(P2_INODE))!=!!(q.seen&PB(P2_IGEN)))bad=1;
+    if((q.seen&PB(P2_INODE)) && (!q.values[P2_INODE] || !q.values[P2_IGEN]))bad=1;
+    if(kind==0 && (!q.values[P2_LIMIT] || q.values[P2_LIMIT]>256))bad=1;
+    if(kind==1 && q.values[P2_COUNTS]>1)bad=1;
+    if(kind==2 && ((!strcmp(q.level,"double_child"))!=!!(q.seen&PB(P2_CHILD)) || q.values[P2_CHILD]>1023 || !q.values[P2_COUNT] || q.values[P2_COUNT]>256))bad=1;
+    if(kind==3){if(q.seen&PB(P2_OFFSET)){if(q.seen&(PB(P2_LOGICAL)|PB(P2_COUNT)))bad=1;}else if((q.seen&(PB(P2_LOGICAL)|PB(P2_COUNT)))!=(PB(P2_LOGICAL)|PB(P2_COUNT)) || !q.values[P2_COUNT] || q.values[P2_COUNT]>256)bad=1;}
+    if(bad){send_err(fd,400,"Bad Request","非法 P2 查询参数");return;}
+    buf_t out;buf_init(&out);int rc=srv_fs_p2_json(&out,kind,&q);
+    if(!rc)send_json(fd,200,"OK",&out);
+    else if(rc==-ENODEV)send_err(fd,503,"Service Unavailable","未挂载或正在恢复");
+    else if(rc==-ESTALE)send_err(fd,409,"Conflict","对象身份或挂载代际变化");
+    else if(rc==-ENOENT)send_err(fd,404,"Not Found","对象不存在或图块尚未提交");
+    else if(rc==-EINVAL || rc==-ENAMETOOLONG || rc==-ENOTDIR)send_err(fd,400,"Bad Request","路径或查询范围无效");
+    else if(rc==-E2BIG)send_err(fd,400,"Bad Request","观测扫描预算超限");
+    else send_err(fd,500,"Internal Server Error","元数据损坏或读取失败");
+    buf_free(&out);
+#undef PB
+}
+
 static void fs_route(int fd, const req_t *r, int role) {
     if (role != ROLE_ADMIN) { send_err(fd,403,"Forbidden","需要管理员权限"); return; }
     if (strcmp(r->method,"GET")) { send_err(fd,405,"Method Not Allowed","仅允许 GET"); return; }
+    const char *p2_routes[]={"/api/fs/directory","/api/fs/inode","/api/fs/index","/api/fs/mapping","/api/fs/job-storage"};
+    for(int i=0;i<5;++i)if(!strcmp(r->path,p2_routes[i])){fs_p2_route(fd,r,i);return;}
     int overview = !strcmp(r->path,"/api/fs/overview");
     int inodes = !strcmp(r->path,"/api/fs/inodes");
     if (!overview && !inodes && strcmp(r->path,"/api/fs/blocks")) { send_err(fd,404,"Not Found","未知接口"); return; }

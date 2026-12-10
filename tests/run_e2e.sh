@@ -141,6 +141,7 @@ if [ -n "$JOB1" ]; then
     wait_job "$JOB1" 60; rc=$?
     check "作业完成" test "$rc" -eq 0
     check "图块全部提交" test "$(job_field "$JOB1" committed)" = "$(job_field "$JOB1" total)"
+    check "Filesystem P2 committed job" python3 tests/test_fs_http.py --base "http://127.0.0.1:$HTTP_PORT" --job "$JOB1" --tile 0
     admins download "$JOB1" result "$WORK/t1.bmp" >/dev/null 2>&1
     "$BIN/serial_ref" "$IMG" blur "$WORK/t1_ref.ppm" >/dev/null 2>&1
     "$BIN/imgtool" cmp "$WORK/t1.bmp" "$WORK/t1_ref.ppm" >/dev/null 2>&1

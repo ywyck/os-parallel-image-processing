@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "inode_generation": "1",
+  "path": "/jobs/12/blocks",
+  "inode": 8,
+  "start": 0,
+  "next_start": 3,
+  "total_slots": 3,
+  "has_more": false,
+  "entries": [
+    {
+      "slot": 2,
+      "name": "t7.blk",
+      "inode": 108,
+      "inode_generation": "1",
+      "type": "file"
+    }
+  ]
+}

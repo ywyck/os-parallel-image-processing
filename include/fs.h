@@ -134,6 +134,48 @@ int fs_inspect_block_range(uint32_t start, uint32_t count, uint8_t *states,
 int fs_inspect_inode_range(uint32_t start, uint32_t count, uint8_t *states,
                            size_t capacity, fs_range_snapshot_t *out);
 
+/* P2 observation: canonical absolute UTF-8 paths, max 511 bytes/32 components.
+ * All calls hold G.lock for resolution and snapshot; no cache/statistics mutation.
+ * ENODEV unmounted, ENOENT missing, ESTALE identity mismatch, E2BIG budget,
+ * EIO damaged metadata. Outputs unchanged on failure. No content CRC verification. */
+#define FS_INSPECT_PAGE 256u
+#define FS_INSPECT_DIR_BUDGET 65536u
+#define FS_INSPECT_INDEX_BUDGET 1026u
+#define FS_INSPECT_POINTER_BUDGET 1050638u
+/* Zero expected fields mean no check; inode and inode_generation must be paired. */
+typedef struct { uint64_t mount_generation, inode_generation; uint32_t inode; } fs_inspect_identity_t;
+typedef struct {
+    uint64_t mount_generation, inode_generation;
+    uint32_t inode, mode, nlink, size_bytes, logical_blocks, atime, mtime, ctime;
+    uint32_t commit_flag, checksum, direct[FS_DIRECT], indirect, dindirect;
+    int counts_valid;
+    uint32_t allocated_data_blocks, allocated_index_blocks, allocated_total_blocks;
+} fs_inode_snapshot_t;
+typedef struct { uint32_t slot, inode, mode; uint64_t inode_generation; char name[FS_NAME_MAX+1]; } fs_directory_entry_t;
+typedef struct {
+    fs_inode_snapshot_t object;
+    uint32_t start, next_start, total_slots, entry_count;
+    int has_more;
+    fs_directory_entry_t entries[FS_INSPECT_PAGE];
+} fs_directory_snapshot_t;
+enum { FS_INDEX_SINGLE, FS_INDEX_DOUBLE_ROOT, FS_INDEX_DOUBLE_CHILD };
+typedef struct {
+    fs_inode_snapshot_t object;
+    uint32_t level, child, index_block, start, count;
+    uint32_t targets[FS_INSPECT_PAGE];
+} fs_index_snapshot_t;
+typedef struct {
+    uint32_t logical_block, offset_in_block, physical_block, addressing, path_count;
+    uint64_t file_offset;
+    struct { uint32_t index_block, entry; } index_path[2];
+} fs_mapping_entry_t;
+typedef struct { fs_inode_snapshot_t object; uint32_t count; fs_mapping_entry_t entries[FS_INSPECT_PAGE]; } fs_mapping_snapshot_t;
+int fs_inspect_inode(const char *path, int include_counts, const fs_inspect_identity_t *expected, fs_inode_snapshot_t *out);
+int fs_inspect_directory(const char *path, uint32_t start, uint32_t limit, const fs_inspect_identity_t *expected, fs_directory_snapshot_t *out);
+int fs_inspect_index(const char *path, uint32_t level, uint32_t child, uint32_t start, uint32_t count, const fs_inspect_identity_t *expected, fs_index_snapshot_t *out);
+/* by_offset=1: offset is a byte position, count must be 1; otherwise offset is logical_start. */
+int fs_inspect_mapping(const char *path, int by_offset, uint64_t offset, uint32_t count, const fs_inspect_identity_t *expected, fs_mapping_snapshot_t *out);
+
 int fs_stat(const char *path, fs_stat_t *st);
 int fs_statfs(fs_space_t *sp);
 int fs_exists(const char *path);

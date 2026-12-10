@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import urllib.request
 import urllib.error
+from urllib.parse import quote
 
 
 def request(base, path, token=None, method="GET", status=200):
@@ -60,12 +61,113 @@ def validate(x):
             assert sum(x["states"]) == x["allocated_count"]
 
 
+def p2_validate(x):
+    assert x["schema_version"] == 1
+    for key in ("mount_generation", "inode_generation"):
+        assert isinstance(x[key], str) and x[key].isdigit() and int(x[key]) > 0
+    assert x["path"].startswith("/") and x["inode"] > 0
+    if "direct" in x:
+        assert len(x["direct"]) == x["direct_count"] == 12
+        assert x["indirect_entries"] == 1024
+        assert x["logical_blocks"] == (x["size_bytes"] + 4095) // 4096
+        assert all(v is None or type(v) is int and v > 0 for v in x["direct"])
+        if x["allocated_total_blocks"] is not None:
+            assert x["allocated_total_blocks"] == x["allocated_data_blocks"] + x["allocated_index_blocks"]
+    if "total_slots" in x:
+        assert x["start"] <= x["next_start"] <= x["total_slots"]
+        assert x["has_more"] == (x["next_start"] < x["total_slots"])
+        for e in x["entries"]:
+            assert x["start"] <= e["slot"] < x["next_start"] and e["name"] not in (".", "..")
+            assert e["type"] in ("file", "directory")
+    if "index_block" in x:
+        assert x["total_entries"] == 1024
+        assert len(x["entries"]) == (x["count"] if x["index_block"] else 0)
+    if "mappings" in x:
+        for m in x["mappings"]:
+            assert m["file_offset"] == m["logical_block"] * 4096
+            assert m["allocated"] == (m["physical_block"] is not None)
+            assert len(m["index_path"]) <= 2
+
+
+def p2_tests(base, admin, user, job=None, tile=0):
+    def get(route, query, status=200):
+        return request(base, "/api/fs/" + route + "?" + query, admin, status=status)
+    routes = {"directory": "path=%2F", "inode": "path=%2F", "index": "path=%2F&level=single&start=0&count=1", "mapping": "path=%2F&offset=0", "job-storage": "job=4294967295"}
+    for route, query in routes.items():
+        url = "/api/fs/" + route + "?" + query
+        request(base, url, status=401)
+        request(base, url, user, status=403)
+        request(base, url, admin, method="POST", status=405)
+    root = get("inode", "path=%2F&include_counts=1"); p2_validate(root)
+    assert root["type"] == "directory" and root["allocated_data_blocks"] > 0
+    default = get("inode", "path=/"); assert default["allocated_total_blocks"] is None
+    directory = get("directory", "path=/&start=0&limit=1"); p2_validate(directory)
+    assert directory["entries"] == [] and directory["next_start"] == 1
+    start = 0
+    while True:
+        page = get("directory", f"path=/&start={start}&limit=2"); p2_validate(page)
+        if not page["has_more"]: break
+        assert page["next_start"] > start
+        start = page["next_start"]
+    index = get("index", "path=/&level=single&start=0&count=1"); p2_validate(index)
+    mapping = get("mapping", "path=/&logical_start=0&count=1"); p2_validate(mapping)
+    assert mapping["mappings"][0]["physical_block"] == root["direct"][0]
+    get("inode", "path=/&generation=0", 409)
+    get("inode", "path=/&generation=" + str(int(root["mount_generation"])+1), 409)
+    ident = f'&inode={root["inode"]}&inode_generation={root["inode_generation"]}'
+    get("mapping", "path=/&offset=0" + ident)
+    get("mapping", "path=/&offset=0&inode=4294967295&inode_generation=1", 409)
+    for query in ("path=%", "path=%GG", "path=%2F%00", "path=%2F%0A", "path=relative", "path=/%FF", "path=/%C0%AF", "path=//jobs", "path=/jobs/../", "path=/./jobs", "path=/jobs/", "path=/&path=/", "path=/&unknown=1", "path=/&generation=%31", "path=/&generation=-1", "path=/&include_counts=2", "path=/&", "path=/" + "a"*600):
+        get("inode", query, 400)
+    get("inode", "path=/%252F", 404)  # exactly once: literal %2F component
+    get("inode", "path=/%E6%B5%8B%E8%AF%95", 404)  # valid UTF-8, absent
+    for route, query in (("directory", "path=/&limit=257"), ("index", "path=/&level=single&start=1023&count=2"), ("index", "path=/&level=double_child&start=0&count=1"), ("mapping", "path=/&offset=0&count=1"), ("mapping", "path=/&logical_start=0&count=257"), ("mapping", "path=/&offset=18446744073709551616"), ("mapping", "path=/&offset=0&inode=1"), ("mapping", f'path=/&offset={root["size_bytes"]}')):
+        get(route, query, 400)
+    get("job-storage", "job=4294967295", 404)
+    samples = {"directory": directory, "inode": root, "index-single": index, "mapping": mapping}
+    for level in ("double_root", "double_child"):
+        query = f"path=/&level={level}&start=0&count=1" + ("&child=0" if level == "double_child" else "")
+        samples["index-"+level.replace("_", "-")] = get("index", query)
+    if job is not None:
+        location = get("job-storage", f"job={job}"); p2_validate(location)
+        assert location["type"] == "directory" and location["tile"] is None
+        location = get("job-storage", f"job={job}&tile={tile}"); p2_validate(location)
+        assert location["committed"] and location["path"] == f"/jobs/{job}/blocks/t{tile}.blk"
+        n = get("inode", "path=" + quote(location["path"], safe="") + "&include_counts=1"); p2_validate(n)
+        assert n["inode"] == location["inode"] and n["commit_flag"] == 1 and n["type"] == "file"
+        get("job-storage", f"job={job}&tile=4294967295", 400)
+        # Walk real mapping through the returned inode and index pages.
+        for logical in (0, 11, 12, 1036):
+            if logical >= n["logical_blocks"]: continue
+            entry = get("mapping", f'path={quote(n["path"], safe="")}&logical_start={logical}&count=1')["mappings"][0]
+            if logical < 12:
+                assert entry["physical_block"] == n["direct"][logical]
+            else:
+                level = "single" if logical < 1036 else "double_child"
+                child = (logical-1036)//1024 if logical >= 1036 else 0
+                slot = logical-12 if logical < 1036 else (logical-1036)%1024
+                query = f'path={quote(n["path"], safe="")}&level={level}&start={slot}&count=1' + (f"&child={child}" if level == "double_child" else "")
+                ix = get("index", query)
+                assert entry["physical_block"] == (ix["entries"][0]["target_block"] if ix["index_block"] else None)
+        samples["job-storage"] = location
+    for name, sample in samples.items():
+        mock = json.loads((Path("docs/mock") / ("fs-" + name + ".json")).read_text(encoding="utf-8"))
+        p2_validate(mock); assert mock.keys() == sample.keys(), name
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
-    base = parser.parse_args().base.rstrip("/")
+    parser.add_argument("--job", type=int)
+    parser.add_argument("--tile", type=int, default=0)
+    args = parser.parse_args()
+    base = args.base.rstrip("/")
     admin = request(base, "/api/login?user=admin&pass=admin123")["token"]
     user = request(base, "/api/login?user=alice&pass=alice123")["token"]
+    if args.job is not None:
+        p2_tests(base, admin, user, args.job, args.tile)
+        print("Filesystem P2 committed-job HTTP tests passed")
+        return
     overview = request(base, "/api/fs/overview", admin)
     validate(overview)
     samples = {"overview": overview}
@@ -103,6 +205,7 @@ def main():
         assert mock.keys() == samples[sample].keys()
     for _ in range(10):
         validate(request(base, "/api/fs/overview", admin))
+    p2_tests(base, admin, user)
     print("Filesystem HTTP tests passed")
 
 

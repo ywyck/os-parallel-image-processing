@@ -661,7 +661,11 @@ static void test_readdir(void) {
 
 #ifdef __linux__
 static int g_pread_fail_after = -1;
+static off_t g_pread_fail_offset = -1;
 ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+    if (offset == g_pread_fail_offset) {
+        g_pread_fail_offset = -1; errno = EIO; return -1;
+    }
     if (g_pread_fail_after == 0) {
         g_pread_fail_after = -1;
         errno = EIO; return -1;
@@ -1677,6 +1681,114 @@ static void test_inspect_lifecycle(void) {
 
 /* ---------------- main ---------------- */
 
+
+/* V3: real sparse pointers, observational invariants and lifetime checks. */
+static void test_inspect_metadata(void) {
+    section("V3 metadata observation");
+    char img[600], report[2048]; img_path(img,sizeof img,"t_p2.img");
+    CHECK(fs_format(img,2048,128)==0 && fs_mount(img)==0,"P2 mount");
+    CHECK(fs_mkdir_p("/p/q")==0 && fs_write_file("/p/q/empty",NULL,0)==0,"P2 directories/empty");
+    CHECK(fs_write_file("/p/q/gone","x",1)==0 && fs_unlink("/p/q/gone")==0,"P2 empty slot");
+    fs_file_t *f=fs_open("/p/q/data",FS_O_CREAT|FS_O_WRONLY);
+    CHECK(f!=NULL,"P2 sparse open");
+    uint32_t logical[]={FS_DIRECT-1,FS_DIRECT,FS_DIRECT+FS_INDIRECT_PTRS-1,FS_DIRECT+FS_INDIRECT_PTRS};
+    if(f){for(unsigned i=0;i<4;++i)CHECK(fs_seek(f,(int64_t)logical[i]*FS_BLOCK_SIZE,SEEK_SET)==0 && fs_write(f,"x",1)==1,"P2 sparse write %u",i);CHECK(fs_close(f)==0,"P2 close");}
+    CHECK(fs_sync()==0 && fs_cache_configure(64)==0,"P2 sync");
+    fs_inode_snapshot_t n={0}, empty={0};fs_directory_snapshot_t d;fs_mapping_snapshot_t m;fs_index_snapshot_t x;
+    fs_cache_stats_t a={0},b={0};uint32_t qa[64],qb[64];
+    void *disk_a=NULL,*disk_b=NULL;size_t size_a=0,size_b=0;
+    CHECK(read_host_file(img,&disk_a,&size_a)==0,"P2 disk snapshot");
+    fs_cache_get_stats(&a);size_t used=bc_order(qa,64);
+    CHECK(fs_inspect_inode("/p/q/data",1,NULL,&n)==0 && n.logical_blocks==logical[3]+1 && n.allocated_data_blocks==4 && n.allocated_index_blocks==3 && n.allocated_total_blocks==7,"P2 sparse counts");
+    CHECK(fs_inspect_inode("/p/q/empty",0,NULL,&empty)==0 && !empty.size_bytes && !empty.counts_valid,"P2 empty inode");
+    CHECK(fs_inspect_directory("/",0,1,NULL,&d)==0 && d.entry_count==0 && d.next_start==1 && d.has_more,"P2 physical dot slot page");
+    CHECK(fs_inspect_directory("/p/q",0,256,NULL,&d)==0 && d.entry_count==2 && !d.has_more,"P2 nested directory types");
+    CHECK(fs_inspect_directory("/p/q",d.total_slots,1,NULL,&d)==0 && d.entry_count==0 && !d.has_more,"P2 terminal page");
+    CHECK(fs_inspect_mapping("/p/q/data",0,0,1,NULL,&m)==0 && !m.entries[0].physical_block && !m.entries[0].path_count,"P2 sparse direct hole");
+    CHECK(fs_inspect_mapping("/p/q/data",0,FS_DIRECT+1,1,NULL,&m)==0 && !m.entries[0].physical_block && m.entries[0].path_count==1,"P2 sparse index hole");
+    CHECK(fs_inspect_index("/p/q/empty",FS_INDEX_SINGLE,0,0,1,NULL,&x)==0 && !x.index_block,"P2 absent index");
+    int fd=open(img,O_RDWR);fs_super_t sb={0};fs_inode_t raw={0};
+    CHECK(fd>=0,"P2 host image open");
+    off_t loc=0;
+    if(fd>=0){
+        CHECK(pread(fd,&sb,sizeof sb,0)==sizeof sb,"P2 raw superblock");loc=(off_t)sb.inode_table_blk*FS_BLOCK_SIZE+(off_t)n.inode*FS_INODE_SIZE;
+        CHECK(pread(fd,&raw,sizeof raw,loc)==sizeof raw && !memcmp(raw.direct,n.direct,sizeof raw.direct) && raw.indirect==n.indirect && raw.dindirect==n.dindirect && raw.atime==n.atime && raw.mtime==n.mtime,"P2 actual inode pointers/times");
+        uint32_t single[FS_INDIRECT_PTRS]={0},root[FS_INDIRECT_PTRS]={0},child[FS_INDIRECT_PTRS]={0};
+        CHECK(pread(fd,single,sizeof single,(off_t)raw.indirect*FS_BLOCK_SIZE)==sizeof single && pread(fd,root,sizeof root,(off_t)raw.dindirect*FS_BLOCK_SIZE)==sizeof root && pread(fd,child,sizeof child,(off_t)root[0]*FS_BLOCK_SIZE)==sizeof child,"P2 actual index blocks");
+        uint32_t expected[]={raw.direct[FS_DIRECT-1],single[0],single[FS_INDIRECT_PTRS-1],child[0]};
+        uint64_t offsets[]={49151,49152,4243455,4243456};
+        for(unsigned i=0;i<4;++i){CHECK(fs_inspect_mapping("/p/q/data",1,offsets[i],1,NULL,&m)==0 && m.entries[0].logical_block==logical[i] && m.entries[0].physical_block==expected[i] && m.entries[0].offset_in_block==offsets[i]%FS_BLOCK_SIZE,"P2 addressing boundary %u",i);}
+        CHECK(fs_inspect_index("/p/q/data",FS_INDEX_SINGLE,0,0,1,NULL,&x)==0 && x.index_block==raw.indirect && x.targets[0]==single[0],"P2 single expansion");
+        CHECK(fs_inspect_index("/p/q/data",FS_INDEX_DOUBLE_ROOT,0,0,1,NULL,&x)==0 && x.targets[0]==root[0],"P2 double root expansion");
+        CHECK(fs_inspect_index("/p/q/data",FS_INDEX_DOUBLE_CHILD,0,0,1,NULL,&x)==0 && x.index_block==root[0] && x.targets[0]==child[0],"P2 double child expansion");
+    }
+    CHECK(fs_inspect_mapping("/p/q/empty",1,0,1,NULL,&m)==-EINVAL && fs_inspect_mapping("/p/q/data",1,n.size_bytes,1,NULL,&m)==-EINVAL && fs_inspect_mapping("/p/q/data",0,UINT64_MAX,1,NULL,&m)==-EINVAL,"P2 EOF and overflow");
+    CHECK(fs_inspect_mapping("/p/q/data",0,0,257,NULL,&m)==-EINVAL && fs_inspect_index("/p/q/data",FS_INDEX_SINGLE,0,1023,2,NULL,&x)==-EINVAL,"P2 bounded query");
+    CHECK(fs_inspect_inode("/absent",0,NULL,&empty)==-ENOENT && fs_inspect_directory("/p/q/data",0,1,NULL,&d)==-ENOTDIR,"P2 missing/non-directory");
+    CHECK(fs_inspect_inode("/p/../q",0,NULL,&empty)==-EINVAL && fs_inspect_inode("//p",0,NULL,&empty)==-EINVAL && fs_inspect_inode("/p/.",0,NULL,&empty)==-EINVAL,"P2 canonical paths");
+    char longpath[600];memset(longpath,'a',sizeof longpath);longpath[0]='/';longpath[sizeof longpath-1]=0;
+    CHECK(fs_inspect_inode(longpath,0,NULL,&empty)<0,"P2 long path");longpath[FS_NAME_MAX+2]=0;
+    CHECK(fs_inspect_inode(longpath,0,NULL,&empty)<0,"P2 long name");
+    fs_cache_get_stats(&b);
+    CHECK(!memcmp(&a,&b,sizeof a) && bc_order(qb,64)==used && !memcmp(qa,qb,used*sizeof *qa),"P2 all queries preserve cache statistics/LRU/capacity");
+    CHECK(read_host_file(img,&disk_b,&size_b)==0 && size_a==size_b && !memcmp(disk_a,disk_b,size_a),"P2 disk metadata unchanged");free(disk_a);free(disk_b);
+    CHECK(fs_cache_configure(0)==0,"P2 uncached faults");
+#ifdef __linux__
+    fs_inode_snapshot_t sentinel;memset(&sentinel,0xa5,sizeof sentinel);empty=sentinel;
+    g_pread_fail_after=0;
+    CHECK(fs_inspect_inode("/p/q/data",1,NULL,&empty)==-EIO && !memcmp(&sentinel,&empty,sizeof empty),"P2 IO failure leaves output unchanged");g_pread_fail_after=-1;
+#endif
+    CHECK(fs_inspect_inode("/p/q/data",0,NULL,&empty)==0,"P2 default snapshot before index fault");
+#ifdef __linux__
+    fs_cache_get_stats(&a);
+    g_pread_fail_offset=(off_t)n.indirect*FS_BLOCK_SIZE;
+    empty=sentinel;
+    CHECK(fs_inspect_inode("/p/q/data",1,NULL,&empty)==-EIO && g_pread_fail_offset==-1 && !memcmp(&sentinel,&empty,sizeof empty),"P2 index IO never partial counts");
+    g_pread_fail_offset=(off_t)n.dindirect*FS_BLOCK_SIZE;
+    CHECK(fs_inspect_mapping("/p/q/data",0,logical[3],1,NULL,&m)==-EIO && g_pread_fail_offset==-1,"P2 double root IO error");
+    g_pread_fail_offset=-1;fs_cache_get_stats(&b);
+    CHECK(!memcmp(&a,&b,sizeof a) && bc_order(NULL,0)==0,"P2 failed index reads preserve cache");
+#endif
+    if(fd>=0){
+        uint32_t saved=0,invalid=sb.total_blocks;
+        off_t indexloc=(off_t)n.indirect*FS_BLOCK_SIZE;
+        CHECK(pread(fd,&saved,sizeof saved,indexloc)==sizeof saved && pwrite(fd,&invalid,sizeof invalid,indexloc)==sizeof invalid,"P2 corrupt index fixture");
+        CHECK(fs_inspect_index("/p/q/data",FS_INDEX_SINGLE,0,0,1,NULL,&x)==-EIO && fs_inspect_inode("/p/q/data",1,NULL,&empty)==-EIO,"P2 damaged index rejected");
+        CHECK(pwrite(fd,&saved,sizeof saved,indexloc)==sizeof saved,"P2 restore index");
+        fs_inode_snapshot_t parent={0};fs_inode_t parentraw={0};
+        CHECK(fs_inspect_inode("/p/q",0,NULL,&parent)==0,"P2 parent fixture");
+        off_t parentloc=(off_t)sb.inode_table_blk*FS_BLOCK_SIZE+(off_t)parent.inode*FS_INODE_SIZE;
+        CHECK(pread(fd,&parentraw,sizeof parentraw,parentloc)==sizeof parentraw,"P2 parent raw");
+        fs_dirent_t original={0},damaged={0};off_t entryloc=(off_t)parent.direct[0]*FS_BLOCK_SIZE+2*FS_DIRENT_SIZE;
+        CHECK(pread(fd,&original,sizeof original,entryloc)==sizeof original,"P2 entry fixture");
+        damaged=original;memset(damaged.name,'x',sizeof damaged.name);
+        CHECK(pwrite(fd,&damaged,sizeof damaged,entryloc)==sizeof damaged && fs_inspect_directory("/p/q",0,256,NULL,&d)==-EIO,"P2 unterminated entry rejected");
+        damaged=original;damaged.ino=sb.inode_count;
+        CHECK(pwrite(fd,&damaged,sizeof damaged,entryloc)==sizeof damaged && fs_inspect_directory("/p/q",0,256,NULL,&d)==-EIO,"P2 dangling entry rejected");
+        CHECK(pwrite(fd,&original,sizeof original,entryloc)==sizeof original,"P2 restore entry");
+        fs_inode_t malformed=parentraw;malformed.size++;
+        CHECK(pwrite(fd,&malformed,sizeof malformed,parentloc)==sizeof malformed && fs_inspect_directory("/p/q",0,1,NULL,&d)==-EIO,"P2 directory alignment");
+        CHECK(pwrite(fd,&parentraw,sizeof parentraw,parentloc)==sizeof parentraw,"P2 restore parent");
+        fs_inode_t broken=raw;broken.direct[0]=sb.total_blocks;
+        CHECK(pwrite(fd,&broken,sizeof broken,loc)==sizeof broken && fs_inspect_inode("/p/q/data",0,NULL,&empty)==-EIO,"P2 invalid pointer");
+        broken.direct[0]=sb.total_blocks-1;
+        CHECK(pwrite(fd,&broken,sizeof broken,loc)==sizeof broken && fs_inspect_inode("/p/q/data",0,NULL,&empty)==-EIO,"P2 unallocated pointer");
+        CHECK(pwrite(fd,&raw,sizeof raw,loc)==sizeof raw,"P2 restore test inode");close(fd);
+    }
+    CHECK(fs_write_file("/p/q/\xE6\xB5\x8B\xE8\xAF\x95",NULL,0)==0 && fs_inspect_inode("/p/q/\xE6\xB5\x8B\xE8\xAF\x95",0,NULL,&empty)==0,"P2 UTF8 name");
+    CHECK(fs_inspect_inode("/p/\xff",0,NULL,&empty)==-EINVAL,"P2 invalid UTF8");
+    CHECK(fs_write_file("/p/q/slot",NULL,0)==0 && fs_unlink("/p/q/slot")==0 && fs_inspect_directory("/p/q",0,256,NULL,&d)==0 && d.entry_count==3,"P2 genuine empty slot omitted");
+    fs_inspect_identity_t identity={n.mount_generation,n.inode_generation,n.inode};
+    CHECK(fs_unlink("/p/q/data")==0 && fs_write_file("/p/q/data","z",1)==0 && fs_inspect_inode("/p/q/data",0,&identity,&empty)==-ESTALE,"P2 reused inode identity");
+    CHECK(fs_inspect_mapping("/p/q/data",0,logical[3],1,NULL,&m)==-EINVAL,"P2 old mapping rejected after replacement");
+    pthread_t worker;int created=pthread_create(&worker,NULL,inspect_business,NULL);CHECK(!created,"P2 concurrency start");
+    if(!created){int valid=1;for(unsigned i=0;i<80;++i){int rc=fs_inspect_inode("/inspect_work",0,NULL,&empty);if(rc!=0 && rc!=-ENOENT)valid=0;if(!rc && (empty.mode!=FS_MODE_FILE || empty.size_bytes>4))valid=0;if(fs_inspect_directory("/",0,256,NULL,&d))valid=0;}void *result=NULL;pthread_join(worker,&result);CHECK(valid && !result,"P2 concurrent metadata queries");}
+    CHECK(fs_check(0,report,sizeof report)==0,"P2 consistency: %s",report);
+    CHECK(fs_unmount()==0 && fs_inspect_inode("/",0,NULL,&empty)==-ENODEV,"P2 unmounted");
+    CHECK(fs_mount(img)==0 && fs_inspect_inode("/",0,NULL,&empty)==0 && empty.mount_generation!=n.mount_generation && fs_inspect_inode("/p/q/data",0,&identity,&empty)==-ESTALE,"P2 remount generation");
+    CHECK(fs_cache_configure(64)==0 && fs_unmount()==0,"P2 cleanup");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); /* 行缓冲：异常退出也能看到进度 */
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -1684,6 +1796,7 @@ int main(int argc, char **argv) {
     printf("文件系统单元测试，工作目录: %s\n", g_dir);
 
     test_format_cursor_isolation();
+    test_inspect_metadata();
     test_inspect_lifecycle();
     test_inspect_buckets();
     test_inspect_cache();
