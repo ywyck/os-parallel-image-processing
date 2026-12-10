@@ -49,7 +49,7 @@ admins() { cli -u admin -w admin123 "$@"; }
 alices() { cli -u alice -w alice123 "$@"; }
 
 start_server() { # start_server [额外参数...]
-    "$BIN/server" --image "$WORK/e2e.img" --web web \
+    "$BIN/server" --image "$WORK/e2e.img" --web web --bind 127.0.0.1 \
         --tcp "$TCP_PORT" --http "$HTTP_PORT" \
         --workers 4 --tile 64 --size 32 \
         --log "$SRV_LOG" "$@" > "$SRV_OUT" 2>&1 &
@@ -203,20 +203,30 @@ OUT="$(admins submit "$IMG" gray normal 2>&1)"
 JOB4="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
 sleep 2
 BEFORE="$(job_field "$JOB4" committed)"
-info "崩溃前已提交 $BEFORE / $(job_field "$JOB4" total) 个图块"
+TOTAL="$(job_field "$JOB4" total)"
+info "崩溃前已提交 $BEFORE / $TOTAL 个图块"
 crash_server
 info "已强制杀死服务端（模拟异常退出）"
 start_server || { bad "重启服务端"; }
 sleep 1
-RESUMED="$(grep -c "恢复作业 $JOB4" "$SRV_LOG" 2>/dev/null || echo 0)"
-check "重启后识别出未完成作业" test "$RESUMED" -ge 1
+RECOVERED="$(sed -n "s/.*恢复作业 ${JOB4}：\([0-9]*\)\/.*/\1/p" "$SRV_LOG" | tail -1)"
+if [[ -n "$BEFORE" && -n "$RECOVERED" && -n "$TOTAL" ]] &&
+   (( BEFORE > 0 && RECOVERED >= BEFORE && RECOVERED < TOTAL )); then
+    ok "重启后识别出未完成作业并保留已提交图块"
+else
+    bad "重启后识别出未完成作业并保留已提交图块"
+fi
 admins admin set_delay ms=0 >/dev/null 2>&1
 wait_job "$JOB4" 90; rc=$?
 check "续跑后作业完成" test "$rc" -eq 0
 DISPATCHED="$(metric 派发)"
-TOTAL="$(job_field "$JOB4" total)"
-info "本次启动共派发 $DISPATCHED 个图块（总数 $TOTAL，崩溃前已提交 $BEFORE）"
-check "只重算未提交的图块（不重复计算）" test "$DISPATCHED" -eq $((TOTAL - BEFORE))
+info "本次启动共派发 $DISPATCHED 个图块（总数 ${TOTAL}，启动时恢复 ${RECOVERED:-未知}）"
+if [[ -n "$DISPATCHED" && -n "$RECOVERED" && -n "$TOTAL" ]] &&
+   (( DISPATCHED == TOTAL - RECOVERED )); then
+    ok "只重算未提交的图块（不重复计算）"
+else
+    bad "只重算未提交的图块（不重复计算）"
+fi
 admins download "$JOB4" result "$WORK/t4.bmp" >/dev/null 2>&1
 "$BIN/serial_ref" "$IMG" gray "$WORK/t4_ref.ppm" >/dev/null 2>&1
 "$BIN/imgtool" cmp "$WORK/t4.bmp" "$WORK/t4_ref.ppm" >/dev/null 2>&1
@@ -236,30 +246,70 @@ check "错误密码被拒绝" bash -c "echo '$BADLOGIN' | grep -q '错误'"
 
 say "T6 抢占式优先级调度"
 admins admin set_policy policy=preempt >/dev/null 2>&1
-admins admin set_delay ms=800 >/dev/null 2>&1
-admins submit "$IMG" gray normal >/dev/null 2>&1
-JOB_LOW="$(admins status | sed -n 's/^\([0-9]*\) *admin .*普通 .*running.*/\1/p' | tail -1)"
-sleep 2
-admins submit "$IMG" sobel high >/dev/null 2>&1
-sleep 3
+admins admin set_delay ms=2500 >/dev/null 2>&1
+OUT="$(admins submit "$IMG" gray normal 2>&1)"
+JOB_LOW="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+RUNNING=0
+for _ in $(seq 1 30); do
+    RUNNING="$(job_field "$JOB_LOW" running)"
+    [[ "${RUNNING:-0}" -eq 4 ]] && break
+    sleep 0.1
+done
+check "四个 worker 正在执行普通图块" test "${RUNNING:-0}" -eq 4
+admins admin pause >/dev/null 2>&1
+PREEMPT_BEFORE="$(metric 抢占)"
+OUT="$(admins submit "$IMG" sobel high 2>&1)"
+JOB_HIGH="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+check "高优先级作业在暂停期间成功入队" test "$(job_state "$JOB_HIGH")" = queued
+check "暂停期间没有抢占" test "$(metric 抢占)" = "$PREEMPT_BEFORE"
+admins admin set_delay ms=0 >/dev/null 2>&1
+admins admin resume >/dev/null 2>&1
 PREEMPT="$(metric 抢占)"
 info "抢占次数=$PREEMPT"
-check "发生了抢占" test "${PREEMPT:-0}" -ge 1
-admins admin set_delay ms=0 >/dev/null 2>&1
+check "恢复调度时重新检查并触发抢占" test "${PREEMPT:-0}" -gt "${PREEMPT_BEFORE:-0}"
 admins admin set_policy policy=priority >/dev/null 2>&1
-sleep 3
+check "恢复调度后高优先级作业完成" wait_job "$JOB_HIGH" 30
+check "恢复调度后普通作业完成" wait_job "$JOB_LOW" 30
 
 # ---------------------------------------------------------------- T7
 
 say "T7 整盘备份与恢复"
 BACKUP="$WORK/backup.img"
-admins admin backup "path=$BACKUP" >/dev/null 2>&1
+admins admin set_delay ms=500 >/dev/null 2>&1
+OUT="$(admins submit "$IMG" gray normal 2>&1)"
+JOB7="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+RUNNING=0
+for _ in $(seq 1 30); do
+    RUNNING="$(job_field "$JOB7" running)"
+    [[ "${RUNNING:-0}" -gt 0 ]] && break
+    sleep 0.1
+done
+check "备份前有图块在运行" test "${RUNNING:-0}" -gt 0
+check "运行中可备份" admins admin backup "path=$BACKUP"
 check "备份文件已生成" test -s "$BACKUP"
-BEFORE_JOBS="$(admins status | sed -n 's/.*作业: 提交=\([0-9]*\).*/\1/p' | head -1)"
-admins admin restore "path=$BACKUP" >/dev/null 2>&1
-sleep 2
-AFTER_STATE="$(admins status 2>&1 | head -3 | tr -d '\n')"
-check "恢复后服务端仍可正常响应" bash -c "echo '$AFTER_STATE' | grep -q '并行图像处理系统'"
+check "备份镜像通过文件系统一致性检查" "$BIN/fsck" "$BACKUP"
+admins admin set_delay ms=0 >/dev/null 2>&1
+check "原服务继续处理并完成作业" wait_job "$JOB7" 60
+check "整盘恢复成功" admins admin restore "path=$BACKUP"
+check "恢复后读得到备份时已完成的作业" admins download "$JOB1" result "$WORK/t7_old.bmp"
+check "已完成作业的结果像素未变" "$BIN/imgtool" cmp "$WORK/t1_ref.ppm" "$WORK/t7_old.bmp"
+check "快照中运行的作业重建后完成" wait_job "$JOB7" 60
+check "镜像恢复确实重建了作业" test "$(job_field "$JOB7" resumed)" = 1
+check "下载续跑结果" admins download "$JOB7" result "$WORK/t7.bmp"
+check "备份续跑后的图像与串行参考一致" "$BIN/imgtool" cmp "$WORK/t4_ref.ppm" "$WORK/t7.bmp"
+
+# Keep the magic and superblock, but truncate the rest of the backup image.
+dd if="$BACKUP" of="$WORK/truncated.img" bs=4096 count=1 2>/dev/null
+if admins admin restore "path=$WORK/truncated.img"; then
+    bad "拒绝发布仅含超级块的截断镜像"
+else
+    ok "拒绝发布仅含超级块的截断镜像"
+fi
+check "恢复失败后原镜像仍能导出结果" admins download "$JOB1" result "$WORK/t7_preserved.bmp"
+check "被保留的原镜像结果像素未变" "$BIN/imgtool" cmp "$WORK/t1_ref.ppm" "$WORK/t7_preserved.bmp"
+OUT="$(admins submit "$IMG" gray normal 2>&1)"
+JOB_AFTER_FAIL="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
+check "恢复失败后原服务仍能处理新作业" wait_job "$JOB_AFTER_FAIL" 30
 
 # ---------------------------------------------------------------- T8
 

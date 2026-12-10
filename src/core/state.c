@@ -575,19 +575,7 @@ int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t 
         return -E2BIG;
     }
 
-    /* 1) 锁内分配编号 */
-    pthread_mutex_lock(&s->lock);
-    if (s->job_count >= SRV_MAX_JOBS) {
-        pthread_mutex_unlock(&s->lock);
-        img_free_tiles(plan);
-        img_free(&img);
-        seterr(err, err_len, "作业数量已达上限 %d", SRV_MAX_JOBS);
-        return -ENOSPC;
-    }
-    uint32_t id = s->next_job_id++;
-    pthread_mutex_unlock(&s->lock);
-
-    /* 2) 构造作业对象（尚未挂入全局表，其他线程看不到） */
+    /* 构造作业对象（尚未挂入全局表，其他线程看不到）。 */
     job_t *job = (job_t *)calloc(1, sizeof *job);
     if (!job) {
         img_free_tiles(plan);
@@ -596,7 +584,6 @@ int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t 
         return -ENOMEM;
     }
     uint64_t tnow = now_ms();
-    job->id = id;
     str_copy(job->owner, sizeof job->owner, owner && *owner ? owner : "anonymous");
     job->op = op;
     job->priority = priority;
@@ -609,8 +596,6 @@ int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t 
     job->grid_y = (img.h + tile_size - 1) / tile_size;
     job->state = JOB_QUEUED;
     job->submit_ms = tnow;
-    snprintf(job->input_path, sizeof job->input_path, "%s/%u/input.img", SRV_DIR_JOBS, id);
-    snprintf(job->result_path, sizeof job->result_path, "%s/%u/result.img", SRV_DIR_JOBS, id);
 
     job->tiles = (srv_tile_t *)calloc((size_t)n, sizeof(srv_tile_t));
     if (!job->tiles) {
@@ -635,17 +620,39 @@ int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t 
     img_free_tiles(plan);
     img_free(&img);
 
-    /* 3) 锁外持久化：输入图像 + 参数文件 + 编号水位 */
+    /* 在持久化前登记整笔提交，让备份和恢复避开未发布的作业目录。 */
+    pthread_mutex_lock(&s->lock);
+    if (s->backing_up || s->restoring || s->shutting_down) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "服务端正在备份、恢复或关闭，请稍后重试");
+        srv_job_free(job);
+        return -EBUSY;
+    }
+    if (s->job_count + s->submissions_inflight >= SRV_MAX_JOBS) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "作业数量已达上限 %d", SRV_MAX_JOBS);
+        srv_job_free(job);
+        return -ENOSPC;
+    }
+    uint32_t id = s->next_job_id++;
+    s->submissions_inflight++;
+    pthread_mutex_unlock(&s->lock);
+
+    job->id = id;
+    snprintf(job->input_path, sizeof job->input_path, "%s/%u/input.img", SRV_DIR_JOBS, id);
+    snprintf(job->result_path, sizeof job->result_path, "%s/%u/result.img", SRV_DIR_JOBS, id);
     persist_next_job_id(id + 1);
     rc = persist_job_create(job, img_data, img_len);
+    pthread_mutex_lock(&s->lock);
+    s->submissions_inflight--;
     if (rc != 0) {
+        pthread_mutex_unlock(&s->lock);
         seterr(err, err_len, "持久化作业失败: %s", fs_strerror(rc));
         srv_job_free(job);
         return rc;
     }
 
-    /* 4) 锁内挂表并入队 */
-    pthread_mutex_lock(&s->lock);
+    /* 锁内挂表并入队。 */
     s->jobs[s->job_count++] = job;
     s->metrics.jobs_submitted++;
     sched_enqueue_job(job);
@@ -1175,9 +1182,11 @@ int srv_pause(void) {
 int srv_resume(void) {
     server_t *s = srv();
     pthread_mutex_lock(&s->lock);
+    int was_paused = s->paused;
     s->paused = 0;
     pthread_mutex_unlock(&s->lock);
     srv_emit("RESUME", 0, 0, 0, -1, 0, "调度已恢复");
+    if (was_paused) sched_notify_high_priority();
     return 0;
 }
 
@@ -1189,29 +1198,24 @@ int srv_set_cache(uint32_t blocks) {
 
 /* ---------------- 备份与恢复 ---------------- */
 
-static int copy_file(const char *src, const char *dst, char *err, size_t err_len) {
+/* dst is a mkstemp template in the live image's directory. */
+static int stage_restore_image(const char *src, char *dst, char *err, size_t err_len) {
     int in = open(src, O_RDONLY);
     if (in < 0) {
         seterr(err, err_len, "无法打开源文件 %s: %s", src, strerror(errno));
         return -errno;
     }
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int out = mkstemp(dst);
     if (out < 0) {
         int e = -errno;
         seterr(err, err_len, "无法创建目标文件 %s: %s", dst, strerror(errno));
         close(in);
         return e;
     }
-    uint8_t *buf = (uint8_t *)malloc(1 << 20);
-    if (!buf) {
-        close(in);
-        close(out);
-        seterr(err, err_len, "内存不足");
-        return -ENOMEM;
-    }
+    uint8_t buf[65536];
     int rc = 0;
     for (;;) {
-        ssize_t n = read(in, buf, 1 << 20);
+        ssize_t n = read(in, buf, sizeof buf);
         if (n < 0) {
             if (errno == EINTR) continue;
             rc = -errno;
@@ -1225,7 +1229,6 @@ static int copy_file(const char *src, const char *dst, char *err, size_t err_len
             break;
         }
     }
-    free(buf);
     if (rc == 0 && fsync(out) != 0) {
         rc = -errno;
         seterr(err, err_len, "fsync 失败: %s", strerror(errno));
@@ -1235,6 +1238,7 @@ static int copy_file(const char *src, const char *dst, char *err, size_t err_len
         rc = -errno;
         seterr(err, err_len, "关闭失败: %s", strerror(errno));
     }
+    if (rc != 0) unlink(dst);
     return rc;
 }
 
@@ -1253,36 +1257,48 @@ static int check_fs_image(const char *path) {
 
 int srv_backup(const char *path, char *err, size_t err_len) {
     server_t *s = srv();
-    const char *img = fs_image_path();
-    if (!img) {
-        seterr(err, err_len, "文件系统未挂载");
-        return -EINVAL;
-    }
-
-    int prev;
     pthread_mutex_lock(&s->lock);
-    prev = s->paused;
-    s->paused = 1;
+    if (s->backing_up || s->restoring || s->shutting_down || s->submissions_inflight) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "服务端有提交或维护操作正在进行，请稍后重试");
+        return -EBUSY;
+    }
+    s->backing_up = 1;
     pthread_mutex_unlock(&s->lock);
 
-    fs_sync();
-    int rc = copy_file(img, path, err, err_len);
+    /* 导出全程持有文件系统锁，图块提交只能在镜像复制前后发生。 */
+    int rc = fs_export_image(path);
 
     pthread_mutex_lock(&s->lock);
-    s->paused = prev;
+    s->backing_up = 0;
     pthread_mutex_unlock(&s->lock);
 
     if (rc == 0) srv_emit("BACKUP", 0, 0, 0, -1, 0, "path=%s", path);
+    else seterr(err, err_len, "备份失败: %s", fs_strerror(rc));
+    sched_notify_high_priority();
     return rc;
+}
+
+static void finish_restore(int previous_pause) {
+    server_t *s = srv();
+    pthread_mutex_lock(&s->lock);
+    s->restoring = 0;
+    s->paused = previous_pause;
+    pthread_mutex_unlock(&s->lock);
+}
+
+static int validate_restore_image(const char *path) {
+    int rc = fs_mount_readonly(path);
+    if (rc != 0) return rc;
+    char report[512];
+    int errors = fs_check(0, report, sizeof report);
+    rc = fs_unmount();
+    if (errors < 0) return errors;
+    return errors > 0 ? -EINVAL : rc;
 }
 
 int srv_restore(const char *path, char *err, size_t err_len) {
     server_t *s = srv();
-    const char *img = fs_image_path();
-    if (!img) {
-        seterr(err, err_len, "文件系统未挂载");
-        return -EINVAL;
-    }
     int rc = check_fs_image(path);
     if (rc != 0) {
         seterr(err, err_len, "%s 不是有效的文件系统镜像", path);
@@ -1290,6 +1306,35 @@ int srv_restore(const char *path, char *err, size_t err_len) {
     }
 
     pthread_mutex_lock(&s->lock);
+    if (s->backing_up || s->restoring || s->shutting_down || s->submissions_inflight) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "服务端有提交或维护操作正在进行，请稍后重试");
+        return -EBUSY;
+    }
+    char img_copy[512];
+    const char *img = fs_image_path();
+    if (!img) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "文件系统未挂载");
+        return -EINVAL;
+    }
+    char *resolved = realpath(img, NULL);
+    if (!resolved || strlen(resolved) >= sizeof img_copy) {
+        int error = resolved ? ENAMETOOLONG : errno;
+        free(resolved);
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "无法定位当前镜像: %s", strerror(error));
+        return -error;
+    }
+    str_copy(img_copy, sizeof img_copy, resolved);
+    free(resolved);
+    struct stat source, target;
+    if (stat(path, &source) == 0 && stat(img_copy, &target) == 0 &&
+        source.st_dev == target.st_dev && source.st_ino == target.st_ino) {
+        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "请使用独立的备份镜像恢复");
+        return -EINVAL;
+    }
     for (int i = 0; i < s->job_count; i++) {
         job_state_t st = s->jobs[i]->state;
         if (st == JOB_RUNNING || st == JOB_COMPLETING) {
@@ -1303,43 +1348,32 @@ int srv_restore(const char *path, char *err, size_t err_len) {
     s->restoring = 1;
     pthread_mutex_unlock(&s->lock);
 
-    char img_copy[512];
-    str_copy(img_copy, sizeof img_copy, img);
-
     srv_emit("RESTORE_BEGIN", 0, 0, 0, -1, 0, "path=%s", path);
+
+    char staged[sizeof img_copy + 24];
+    snprintf(staged, sizeof staged, "%s.restore-XXXXXX", img_copy);
+    rc = stage_restore_image(path, staged, err, err_len);
+    if (rc != 0) {
+        finish_restore(prev);
+        return rc;
+    }
 
     sched_stop();
     worker_pool_shutdown();
 
-    pthread_mutex_lock(&s->lock);
-    q_clear();
-    memset(s->workers, 0, sizeof s->workers);
-    s->worker_count = 0;
-    pthread_mutex_unlock(&s->lock);
-
-    fs_sync();
-    fs_unmount();
-
-    char ioerr[256];
-    rc = copy_file(path, img_copy, ioerr, sizeof ioerr);
-    if (rc != 0) {
-        seterr(err, err_len, "覆盖镜像失败: %s", ioerr);
-        /* 尽力恢复：重新挂载（可能已损坏） */
-        fs_mount(img_copy);
-        pthread_mutex_lock(&s->lock);
-        s->restoring = 0;
-        s->paused = prev;
-        pthread_mutex_unlock(&s->lock);
-        return rc;
+    int restore_rc = fs_unmount();
+    if (restore_rc == 0) restore_rc = validate_restore_image(staged);
+    if (restore_rc == 0 && rename(staged, img_copy) != 0) restore_rc = -errno;
+    if (restore_rc != 0) {
+        unlink(staged);
+        seterr(err, err_len, "恢复失败，保留原镜像: %s", fs_strerror(restore_rc));
     }
 
+    /* If validation or publication failed, img_copy still refers to the original. */
     rc = fs_mount(img_copy);
     if (rc != 0) {
-        seterr(err, err_len, "恢复后挂载失败: %s", fs_strerror(rc));
-        pthread_mutex_lock(&s->lock);
-        s->restoring = 0;
-        s->paused = prev;
-        pthread_mutex_unlock(&s->lock);
+        seterr(err, err_len, "重新挂载镜像失败: %s", fs_strerror(rc));
+        finish_restore(prev);
         return rc;
     }
 
@@ -1365,13 +1399,10 @@ int srv_restore(const char *path, char *err, size_t err_len) {
     for (int i = 0; i < s->worker_count; i++) sched_spawn_worker(i, 0);
     sched_start();
 
-    pthread_mutex_lock(&s->lock);
-    s->restoring = 0;
-    s->paused = prev;
-    pthread_mutex_unlock(&s->lock);
-
-    srv_emit("RESTORE_DONE", 0, 0, 0, -1, 0, "恢复作业=%d", resumed);
-    return 0;
+    finish_restore(prev);
+    if (restore_rc == 0)
+        srv_emit("RESTORE_DONE", 0, 0, 0, -1, 0, "恢复作业=%d", resumed);
+    return restore_rc;
 }
 
 /* Filesystem visualization adapters: serialize only after snapshot lock release. */

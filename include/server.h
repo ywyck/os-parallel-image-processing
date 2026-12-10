@@ -225,6 +225,8 @@ typedef struct {
     int running;
     int shutting_down;
     int restoring;
+    int backing_up;
+    int submissions_inflight;
     uint64_t start_ms;
 } server_t;
 

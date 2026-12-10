@@ -447,7 +447,7 @@ int persist_resume_all(void) {
         job_t *job = rebuild_job(id);
         if (!job) continue;
 
-        /* 1) 是否已有完成标记 */
+        /* 1) 完成标记和可读取的结果图必须同时存在。 */
         char dir[SRV_PATH_MAX], donep[256];
         persist_job_dir(id, dir, sizeof dir);
         snprintf(donep, sizeof donep, "%s/done", dir);
@@ -466,9 +466,17 @@ int persist_resume_all(void) {
             }
         }
         free(ddata);
+        if (completed) {
+            void *result_data = NULL;
+            size_t result_len = 0;
+            completed = fs_read_verified(job->result_path, &result_data, &result_len) == 0 &&
+                        result_len > 0;
+            free(result_data);
+        }
 
         /* 2) 逐块核对 */
         int committed = 0;
+        int out_channels = op_out_channels(job->op, job->channels);
         for (int i = 0; i < job->total; i++) {
             int w = 0, h = 0, ch = 0;
             uint8_t *px = NULL;
@@ -477,7 +485,7 @@ int persist_resume_all(void) {
             int rc = persist_read_tile(id, (uint32_t)i, &w, &h, &ch, &px, &crc, &att, &pid);
             if (rc != 0) continue;
             free(px);
-            if (w != job->tiles[i].w || h != job->tiles[i].h) continue;
+            if (w != job->tiles[i].w || h != job->tiles[i].h || ch != out_channels) continue;
             srv_tile_t *t = &job->tiles[i];
             t->state = TILE_DONE;
             t->committed = 1;
@@ -494,14 +502,14 @@ int persist_resume_all(void) {
         if (completed && committed == job->total) {
             job->state = JOB_COMPLETED;
             job->done_ms = done_ms ? done_ms : now_ms();
-            for (int i = 0; i < job->total; i++)
-                if (!job->tiles[i].committed) job->tiles[i].state = TILE_QUEUED;
         } else if (committed == job->total) {
             /* 图块齐全但结果图还没写完：崩溃恰好发生在拼图阶段 —— 立刻补齐 */
             img_t result;
             memset(&result, 0, sizeof result);
-            if (persist_assemble(job, &result) == 0) {
-                if (persist_job_result(job, &result) == 0) {
+            int rc = persist_assemble(job, &result);
+            if (rc == 0) {
+                rc = persist_job_result(job, &result);
+                if (rc == 0) {
                     job->state = JOB_COMPLETED;
                     job->done_ms = now_ms();
                     persist_job_done_marker(job, crc32_calc(result.px,
@@ -511,7 +519,12 @@ int persist_resume_all(void) {
                 }
             }
             img_free(&result);
-            if (job->state != JOB_COMPLETED) job->state = JOB_RUNNING;
+            if (rc != 0) {
+                job->state = JOB_FAILED;
+                job->done_ms = now_ms();
+                str_copy(job->fail_reason, sizeof job->fail_reason, fs_strerror(rc));
+                LOGE("作业 %u 恢复结果图失败：%s", id, job->fail_reason);
+            }
         } else {
             job->state = JOB_RUNNING;
         }
@@ -521,7 +534,7 @@ int persist_resume_all(void) {
         if (s->job_count < SRV_MAX_JOBS) {
             s->jobs[s->job_count++] = job;
             s->metrics.jobs_resumed++;
-            if (job->state != JOB_COMPLETED) sched_enqueue_job(job);
+            if (job->state == JOB_RUNNING) sched_enqueue_job(job);
             pthread_mutex_unlock(&s->lock);
             resumed++;
             LOGI("恢复作业 %u：%d/%d 图块已提交，状态=%s", id, committed, job->total,
