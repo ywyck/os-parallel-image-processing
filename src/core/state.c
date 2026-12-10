@@ -794,7 +794,7 @@ void srv_state_json(buf_t *out) {
     fs_cache_stats_t cs;
     memset(&cs, 0, sizeof cs);
     fs_cache_get_stats(&cs);
-    double hr = cs.accesses ? (double)cs.hits / (double)cs.accesses : 0.0;
+    double hr = (cs.hits+cs.misses) ? (double)cs.hits / (double)(cs.hits+cs.misses) : 0.0;
     buf_printf(out,
                "  \"cache\": {\"capacity\": %u, \"used\": %u, \"accesses\": %llu, \"hits\": %llu"
                ", \"misses\": %llu, \"evictions\": %llu, \"writes\": %llu, \"hit_rate\": %.4f},\n",
@@ -1057,7 +1057,7 @@ void srv_summary_text(buf_t *out, const char *user, int role) {
     buf_printf(out, "[LRU 块缓存] 容量=%u 已用=%u 命中=%llu 未命中=%llu 淘汰=%llu 命中率=%.1f%%\n",
                cs.capacity, cs.used, (unsigned long long)cs.hits, (unsigned long long)cs.misses,
                (unsigned long long)cs.evictions,
-               cs.accesses ? 100.0 * (double)cs.hits / (double)cs.accesses : 0.0);
+               (cs.hits+cs.misses) ? 100.0 * (double)cs.hits / (double)(cs.hits+cs.misses) : 0.0);
 
     pthread_mutex_unlock(&s->lock);
 }
@@ -1371,5 +1371,136 @@ int srv_restore(const char *path, char *err, size_t err_len) {
     pthread_mutex_unlock(&s->lock);
 
     srv_emit("RESTORE_DONE", 0, 0, 0, -1, 0, "恢复作业=%d", resumed);
+    return 0;
+}
+
+/* Filesystem visualization adapters: serialize only after snapshot lock release. */
+int srv_fs_overview_json(buf_t *out, int has_generation, uint64_t generation) {
+    fs_layout_snapshot_t x;
+    int rc = fs_inspect_layout(&x);
+    if (rc) return rc;
+    if (has_generation && generation != x.mount_generation) return -ESTALE;
+    if (x.free_blocks > x.data.block_count || x.free_inodes > x.inode_count) return -EIO;
+    uint32_t used = x.data.block_count - x.free_blocks;
+    rc = buf_printf(out, "{\"schema_version\":1,\"mount_generation\":\"%llu\",\"magic\":%u,\"version\":%u,\"block_size\":%u,\"total_blocks\":%u,\"inode_size\":%u,\"inode_count\":%u,\"root_ino\":%u,\"free_blocks\":%u,\"free_inodes\":%u,\"allocated_inodes\":%u,\"disk_bytes\":%llu,\"data_blocks\":%u,\"used_data_blocks\":%u,\"data_bytes\":%llu,\"used_data_bytes\":%llu,\"free_data_bytes\":%llu,\"data_utilization\":%.12f,\"regions\":[",
+        (unsigned long long)x.mount_generation, x.magic, x.version, x.block_size, x.total_blocks, x.inode_size, x.inode_count, x.root_ino, x.free_blocks, x.free_inodes, x.inode_count-x.free_inodes,
+        (unsigned long long)x.total_blocks*x.block_size, x.data.block_count, used,
+        (unsigned long long)x.data.block_count*x.block_size, (unsigned long long)used*x.block_size,
+        (unsigned long long)x.free_blocks*x.block_size, x.data.block_count ? (double)used/x.data.block_count : 0);
+    fs_layout_region_t regions[] = {x.superblock,x.inode_bitmap,x.block_bitmap,x.inode_table,x.data};
+    const char *names[] = {"superblock","inode_bitmap","block_bitmap","inode_table","data"};
+    for (unsigned i=0; !rc && i<5; ++i) rc = buf_printf(out, "%s{\"type\":\"%s\",\"start_block\":%u,\"block_count\":%u,\"byte_size\":%llu}", i ? "," : "", names[i], regions[i].start_block, regions[i].block_count, (unsigned long long)regions[i].block_count*x.block_size);
+    if (!rc) rc = buf_append_str(out, "]}");
+    return rc;
+}
+
+int srv_fs_bitmap_json(buf_t *out, int inodes, int aggregate, uint32_t start,
+    uint32_t count, uint32_t buckets, int has_generation, uint64_t generation) {
+    fs_bitmap_bucket_t items[FS_INSPECT_MAX_BUCKETS];
+    uint8_t states[FS_INSPECT_MAX_ITEMS];
+    fs_bucket_snapshot_t a; fs_range_snapshot_t d;
+    int rc;
+    if (aggregate) rc = inodes ? fs_inspect_inode_buckets(start,count,buckets,items,FS_INSPECT_MAX_BUCKETS,&a) : fs_inspect_block_buckets(start,count,buckets,items,FS_INSPECT_MAX_BUCKETS,&a);
+    else rc = inodes ? fs_inspect_inode_range(start,count,states,sizeof states,&d) : fs_inspect_block_range(start,count,states,sizeof states,&d);
+    if (rc) return rc;
+    uint64_t gen = aggregate ? a.mount_generation : d.mount_generation;
+    if (has_generation && generation != gen) return -ESTALE;
+    rc = buf_printf(out, "{\"schema_version\":1,\"mount_generation\":\"%llu\",\"kind\":\"%s\",\"mode\":\"%s\",\"start\":%u,\"count\":%u,\"allocated_count\":%u,\"free_count\":%u,\"%s\":[", (unsigned long long)gen, inodes ? "inode" : "block", aggregate ? "aggregate" : "detail", start,count,aggregate ? a.allocated_count : d.allocated_count,aggregate ? a.free_count : d.free_count,aggregate ? "buckets" : "states");
+    for (uint32_t i=0; !rc && i<(aggregate ? a.bucket_count : count); ++i) {
+        if (aggregate) rc = buf_printf(out,"%s{\"start\":%u,\"count\":%u,\"allocated_count\":%u,\"free_count\":%u}",i ? "," : "",items[i].start,items[i].count,items[i].allocated_count,items[i].free_count);
+        else rc = buf_printf(out,"%s%u",i ? "," : "",states[i]);
+    }
+    if (!rc) rc = buf_append_str(out,"]}");
+    return rc;
+}
+
+/* P2 uses bounded snapshots. Job lookup follows Server lock -> FS lock, matching
+ * restoration exclusion; no job pointer survives unlock and no JSON is built there. */
+static int p2_json_string(buf_t *out, const char *s) {
+    int rc=buf_append_str(out,"\"");
+    for (const unsigned char *p=(const unsigned char *)s; !rc && *p; ++p) {
+        if (*p=='"' || *p=='\\') rc=buf_printf(out,"\\%c",*p);
+        else if (*p<32) rc=buf_printf(out,"\\u%04x",(unsigned)*p);
+        else rc=buf_append(out,p,1);
+    }
+    return rc ? rc : buf_append_str(out,"\"");
+}
+
+int srv_fs_p2_json(buf_t *out,int kind,const fs_p2_request_t *q) {
+    fs_inspect_identity_t expected={.mount_generation=q->values[P2_GEN],.inode=q->values[P2_INODE],.inode_generation=q->values[P2_IGEN]};
+    fs_inode_snapshot_t n; fs_directory_snapshot_t dir;
+    fs_index_snapshot_t index; fs_mapping_snapshot_t map;
+    const char *path=q->path;char jobpath[512];int rc=0;
+    if(kind==0){rc=fs_inspect_directory(path,(uint32_t)q->values[P2_START],(uint32_t)q->values[P2_LIMIT],&expected,&dir);if(!rc)n=dir.object;}
+    else if(kind==1)rc=fs_inspect_inode(path,(int)q->values[P2_COUNTS],&expected,&n);
+    else if(kind==2){uint32_t level=!strcmp(q->level,"single")?FS_INDEX_SINGLE:!strcmp(q->level,"double_root")?FS_INDEX_DOUBLE_ROOT:FS_INDEX_DOUBLE_CHILD;rc=fs_inspect_index(path,level,(uint32_t)q->values[P2_CHILD],(uint32_t)q->values[P2_START],(uint32_t)q->values[P2_COUNT],&expected,&index);if(!rc)n=index.object;}
+    else if(kind==3){int offset=!!(q->seen&(1u<<P2_OFFSET));rc=fs_inspect_mapping(path,offset,q->values[offset?P2_OFFSET:P2_LOGICAL],offset?1:(uint32_t)q->values[P2_COUNT],&expected,&map);if(!rc)n=map.object;}
+    else {
+        server_t *s=srv();pthread_mutex_lock(&s->lock);
+        job_t *j=srv_find_job((uint32_t)q->values[P2_JOB]);
+        int tile=!!(q->seen&(1u<<P2_TILE));uint64_t idx=q->values[P2_TILE];
+        if(s->restoring || s->shutting_down)rc=-ENODEV;
+        else if(!j)rc=-ENOENT;
+        else if(tile && (j->total<0 || idx>=(uint64_t)j->total))rc=-EINVAL;
+        else if(tile && !j->tiles[idx].committed)rc=-ENOENT;
+        else {
+            if(tile)persist_tile_path(j->id,(uint32_t)idx,jobpath,sizeof jobpath);else persist_job_dir(j->id,jobpath,sizeof jobpath);
+            rc=fs_inspect_inode(jobpath,0,&expected,&n);
+            if(rc==-ENOENT || rc==-ENOTDIR)rc=-EIO;
+            if(!rc && (n.mode!=(tile?FS_MODE_FILE:FS_MODE_DIR) || (tile && n.commit_flag!=1)))rc=-EIO;
+        }
+        pthread_mutex_unlock(&s->lock);path=jobpath;
+    }
+    if(rc)return rc;
+    if((q->seen&(1u<<P2_GEN)) && q->values[P2_GEN]!=n.mount_generation)return -ESTALE;
+    if((q->seen&(1u<<P2_INODE)) && (q->values[P2_INODE]!=n.inode || q->values[P2_IGEN]!=n.inode_generation))return -ESTALE;
+    rc=buf_reserve(out,131072);if(rc)return rc;
+#define P2_PRINT(...) do { rc=buf_printf(out,__VA_ARGS__); if(rc)return rc; } while(0)
+#define P2_PTR(value) do { if(value) {P2_PRINT("%u",(uint32_t)(value));} else {P2_PRINT("null");} } while(0)
+    P2_PRINT("{\"schema_version\":1,\"mount_generation\":\"%llu\",\"inode_generation\":\"%llu\",\"path\":",(unsigned long long)n.mount_generation,(unsigned long long)n.inode_generation);
+    rc=p2_json_string(out,path);if(rc)return rc;P2_PRINT(",\"inode\":%u",n.inode);
+    if(kind==0){
+        P2_PRINT(",\"start\":%u,\"next_start\":%u,\"total_slots\":%u,\"has_more\":%s,\"entries\":[",dir.start,dir.next_start,dir.total_slots,dir.has_more?"true":"false");
+        for(uint32_t i=0;i<dir.entry_count;++i){fs_directory_entry_t *e=&dir.entries[i];P2_PRINT("%s{\"slot\":%u,\"name\":",i?",":"",e->slot);rc=p2_json_string(out,e->name);if(rc)return rc;P2_PRINT(",\"inode\":%u,\"inode_generation\":\"%llu\",\"type\":\"%s\"}",e->inode,(unsigned long long)e->inode_generation,e->mode==FS_MODE_FILE?"file":"directory");}P2_PRINT("]");
+    } else if(kind==1){
+        P2_PRINT(",\"type\":\"%s\",\"mode\":%u,\"nlink\":%u,\"size_bytes\":%u,\"block_size\":%u,\"logical_blocks\":%u,\"atime\":%u,\"mtime\":%u,\"ctime\":%u,\"commit_flag\":%u,\"checksum\":%u,\"direct_count\":%u,\"indirect_entries\":%u,\"direct\":[",n.mode==FS_MODE_FILE?"file":"directory",n.mode,n.nlink,n.size_bytes,FS_BLOCK_SIZE,n.logical_blocks,n.atime,n.mtime,n.ctime,n.commit_flag,n.checksum,FS_DIRECT,FS_INDIRECT_PTRS);
+        for(unsigned i=0;i<FS_DIRECT;++i){if(i)P2_PRINT(",");P2_PTR(n.direct[i]);}P2_PRINT("],\"indirect\":");P2_PTR(n.indirect);P2_PRINT(",\"dindirect\":");P2_PTR(n.dindirect);
+        if(n.counts_valid)P2_PRINT(",\"allocated_data_blocks\":%u,\"allocated_index_blocks\":%u,\"allocated_total_blocks\":%u",n.allocated_data_blocks,n.allocated_index_blocks,n.allocated_total_blocks);
+        else P2_PRINT(",\"allocated_data_blocks\":null,\"allocated_index_blocks\":null,\"allocated_total_blocks\":null");
+    } else if(kind==2){
+        P2_PRINT(",\"level\":\"%s\",\"child\":",q->level);if(index.level==FS_INDEX_DOUBLE_CHILD)P2_PRINT("%u",index.child);else P2_PRINT("null");
+        P2_PRINT(",\"index_block\":");P2_PTR(index.index_block);P2_PRINT(",\"start\":%u,\"count\":%u,\"total_entries\":%u,\"entries\":[",index.start,index.count,FS_INDIRECT_PTRS);
+        for(uint32_t i=0;index.index_block && i<index.count;++i){P2_PRINT("%s{\"entry\":%u,\"target_block\":",i?",":"",index.start+i);P2_PTR(index.targets[i]);P2_PRINT(",\"target_kind\":\"%s\"}",index.level==FS_INDEX_DOUBLE_ROOT?"index":"data");}P2_PRINT("]");
+    } else if(kind==3){
+        const char *names[]={"direct","single_indirect","double_indirect"};P2_PRINT(",\"mappings\":[");
+        for(uint32_t i=0;i<map.count;++i){fs_mapping_entry_t *m=&map.entries[i];P2_PRINT("%s{\"logical_block\":%u,\"file_offset\":%llu,\"offset_in_block\":%u,\"addressing\":\"%s\",\"physical_block\":",i?",":"",m->logical_block,(unsigned long long)m->file_offset,m->offset_in_block,names[m->addressing]);P2_PTR(m->physical_block);P2_PRINT(",\"allocated\":%s,\"index_path\":[",m->physical_block?"true":"false");for(unsigned j=0;j<m->path_count;++j)P2_PRINT("%s{\"index_block\":%u,\"entry\":%u}",j?",":"",m->index_path[j].index_block,m->index_path[j].entry);P2_PRINT("]}");}P2_PRINT("]");
+    } else {P2_PRINT(",\"job\":%u,\"tile\":",(uint32_t)q->values[P2_JOB]);if(q->seen&(1u<<P2_TILE))P2_PRINT("%u",(uint32_t)q->values[P2_TILE]);else P2_PRINT("null");P2_PRINT(",\"type\":\"%s\",\"committed\":%s",n.mode==FS_MODE_FILE?"file":"directory",q->seen&(1u<<P2_TILE)?"true":"null");}
+    P2_PRINT("}");
+#undef P2_PTR
+#undef P2_PRINT
+    return 0;
+}
+
+
+int srv_fs_cache_json(buf_t *out,uint32_t head,uint32_t tail,int expected,uint64_t generation) {
+    fs_cache_snapshot_t n;
+    int rc=fs_inspect_cache(head,tail,&n);
+    if(rc)return rc;
+    if(expected && generation!=n.mount_generation)return -ESTALE;
+    fs_cache_stats_t *s=&n.stats;
+#define CP(...) do {rc=buf_printf(out,__VA_ARGS__);if(rc)return rc;} while(0)
+#define COUNT(key,value) CP(",\"" key "\":\"%llu\"",(unsigned long long)(value))
+    CP("{\"schema_version\":1,\"mount_generation\":\"%llu\",\"stats_generation\":\"%llu\",\"snapshot_ms\":%llu,\"policy\":\"LRU\",\"write_policy\":\"write_through\",\"write_allocate\":true,\"enabled\":%s,\"block_size\":%u,\"capacity\":%u,\"used\":%u,\"occupancy_rate\":",(unsigned long long)n.mount_generation,(unsigned long long)n.stats_generation,(unsigned long long)n.snapshot_ms,s->capacity?"true":"false",FS_BLOCK_SIZE,s->capacity,s->used);
+    if(s->capacity)CP("%.12f",(double)s->used/s->capacity);else CP("null");
+    COUNT("accesses",s->accesses);COUNT("reads",s->hits+s->misses);COUNT("hits",s->hits);COUNT("misses",s->misses);COUNT("writes",s->writes);
+    COUNT("evictions",s->evictions);COUNT("backend_reads",s->backend_reads);COUNT("backend_writes",s->backend_writes);COUNT("read_errors",s->read_errors);COUNT("write_errors",s->write_errors);
+    CP(",\"hit_rate\":");if(s->hits+s->misses)CP("%.12f",(double)s->hits/(s->hits+s->misses));else CP("null");
+    CP(",\"classes\":{");const char *names[]={"other","metadata","data"};
+    for(unsigned i=0;i<3;++i){CP("%s\"%s\":{\"reads\":\"%llu\"",i?",":"",names[i],(unsigned long long)s->class_reads[i]);COUNT("hits",s->class_hits[i]);COUNT("misses",s->class_misses[i]);CP(",\"hit_rate\":");if(s->class_reads[i])CP("%.12f",(double)s->class_hits[i]/s->class_reads[i]);else CP("null");CP("}");}
+    CP("},\"queue\":{\"order\":\"MRU_to_LRU\",\"total\":%u,\"omitted\":%u,\"head\":[",n.total,n.omitted);
+    for(uint32_t i=0;i<n.head_count;++i)CP("%s%u",i?",":"",n.head[i]);
+    CP("],\"tail\":[");for(uint32_t i=0;i<n.tail_count;++i)CP("%s%u",i?",":"",n.tail[i]);CP("]}}");
+#undef COUNT
+#undef CP
     return 0;
 }

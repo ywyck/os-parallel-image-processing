@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "stats_generation": "1",
+  "snapshot_ms": 125000,
+  "policy": "LRU",
+  "write_policy": "write_through",
+  "write_allocate": true,
+  "enabled": true,
+  "block_size": 4096,
+  "capacity": 8,
+  "used": 5,
+  "occupancy_rate": 0.625,
+  "accesses": "140",
+  "reads": "100",
+  "hits": "70",
+  "misses": "30",
+  "writes": "40",
+  "hit_rate": 0.7,
+  "evictions": "12",
+  "backend_reads": "30",
+  "backend_writes": "40",
+  "read_errors": "0",
+  "write_errors": "0",
+  "classes": {
+    "metadata": {
+      "reads": "60",
+      "hits": "50",
+      "misses": "10",
+      "hit_rate": 0.8333333333333334
+    },
+    "data": {
+      "reads": "30",
+      "hits": "16",
+      "misses": "14",
+      "hit_rate": 0.5333333333333333
+    },
+    "other": {
+      "reads": "10",
+      "hits": "4",
+      "misses": "6",
+      "hit_rate": 0.4
+    }
+  },
+  "queue": {
+    "order": "MRU_to_LRU",
+    "total": 5,
+    "head": [
+      108,
+      35,
+      912
+    ],
+    "tail": [
+      46,
+      89
+    ],
+    "omitted": 0
+  }
+}

@@ -40,11 +40,11 @@ typedef struct {
  *                          小工具
  * ===================================================================== */
 
-static void job_dir(uint32_t id, char *out, size_t n) {
+void persist_job_dir(uint32_t id, char *out, size_t n) {
     snprintf(out, n, "%s/%u", SRV_DIR_JOBS, id);
 }
 
-static void tile_path(uint32_t id, uint32_t idx, char *out, size_t n) {
+void persist_tile_path(uint32_t id, uint32_t idx, char *out, size_t n) {
     snprintf(out, n, "%s/%u/blocks/t%u.blk", SRV_DIR_JOBS, id, idx);
 }
 
@@ -144,7 +144,7 @@ int persist_attempt_log(uint32_t job_id, const attempt_rec_t *rec) {
 int persist_job_create(job_t *job, const uint8_t *img_data, size_t img_len) {
     char dir[SRV_PATH_MAX], blocks[256], params[256], log[256];
 
-    job_dir(job->id, dir, sizeof dir);
+    persist_job_dir(job->id, dir, sizeof dir);
     int rc = fs_mkdir_p(dir);
     if (rc != 0) return rc;
     snprintf(blocks, sizeof blocks, "%s/blocks", dir);
@@ -186,7 +186,7 @@ int persist_job_create(job_t *job, const uint8_t *img_data, size_t img_len) {
 int persist_tile_commit(uint32_t job_id, uint32_t tile_idx, uint32_t attempt, int pid,
                         const srv_tile_t *t, const uint8_t *px, size_t len, uint32_t crc) {
     char path[256];
-    tile_path(job_id, tile_idx, path, sizeof path);
+    persist_tile_path(job_id, tile_idx, path, sizeof path);
 
     size_t total = sizeof(blk_hdr_t) + len;
     uint8_t *buf = (uint8_t *)malloc(total);
@@ -212,7 +212,7 @@ int persist_tile_commit(uint32_t job_id, uint32_t tile_idx, uint32_t attempt, in
 int persist_read_tile(uint32_t job_id, uint32_t tile_idx, int *w, int *h, int *channels,
                       uint8_t **px, uint32_t *crc, uint32_t *attempt, int *pid) {
     char path[256];
-    tile_path(job_id, tile_idx, path, sizeof path);
+    persist_tile_path(job_id, tile_idx, path, sizeof path);
 
     uint8_t *data = NULL;
     size_t len = 0;
@@ -347,7 +347,7 @@ static int cmp_u32(const void *a, const void *b) {
 /** 读 params 并重建 job_t（几何信息由切块函数重算，保证与提交时一致）。 */
 static job_t *rebuild_job(uint32_t id) {
     char dir[SRV_PATH_MAX], params[256];
-    job_dir(id, dir, sizeof dir);
+    persist_job_dir(id, dir, sizeof dir);
     snprintf(params, sizeof params, "%s/params", dir);
 
     uint8_t *data = NULL;
@@ -449,7 +449,7 @@ int persist_resume_all(void) {
 
         /* 1) 是否已有完成标记 */
         char dir[SRV_PATH_MAX], donep[256];
-        job_dir(id, dir, sizeof dir);
+        persist_job_dir(id, dir, sizeof dir);
         snprintf(donep, sizeof donep, "%s/done", dir);
         int completed = 0;
         uint64_t done_ms = 0;

@@ -48,3 +48,12 @@ jobs:
             build/test_tmp/cache.csv
             **/cache-bench.log
           if-no-files-found: warn
+
+      - name: Build complete system
+        run: make all
+
+      - name: Run all unit tests
+        run: make test
+
+      - name: Run end-to-end and filesystem HTTP tests
+        run: make e2e

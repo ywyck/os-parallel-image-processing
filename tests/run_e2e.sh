@@ -112,6 +112,7 @@ metric() { # metric <名称>  从 status 文本里取指标
 }
 
 cleanup() {
+    admins admin resume >/dev/null 2>&1 || true
     stop_server
 }
 trap cleanup EXIT
@@ -128,21 +129,30 @@ check "构建产物齐全" test -x "$BIN/server" -a -x "$BIN/client" -a -x "$BIN
 start_server || exit 1
 info "服务端已启动 (pid=$SRV_PID)"
 
+# Stable stage before any jobs are submitted: cross-request bitmap comparisons.
+check "Filesystem HTTP API" python3 tests/test_fs_http.py --base "http://127.0.0.1:$HTTP_PORT"
+
 # ---------------------------------------------------------------- T1
 
 say "T1 提交作业并校验结果与串行参考一致"
+if admins admin pause; then ok "暂停 T1 调度"; else bad "暂停 T1 调度"; exit 1; fi
 OUT="$(alices submit "$IMG" blur normal 2>&1)"
 JOB1="$(echo "$OUT" | sed -n 's/.*作业号 \([0-9]*\).*/\1/p' | head -1)"
 check "提交成功并拿到作业号" test -n "$JOB1"
 if [ -n "$JOB1" ]; then
+    check "Filesystem uncommitted tile" python3 tests/test_fs_http.py --base "http://127.0.0.1:$HTTP_PORT" --pending-job "$JOB1" --cache-baseline "$WORK/cache-before.json"
+    check "恢复 T1 调度" admins admin resume
     wait_job "$JOB1" 60; rc=$?
     check "作业完成" test "$rc" -eq 0
     check "图块全部提交" test "$(job_field "$JOB1" committed)" = "$(job_field "$JOB1" total)"
+    check "Filesystem P2 committed job" python3 tests/test_fs_http.py --base "http://127.0.0.1:$HTTP_PORT" --job "$JOB1" --tile 0 --cache-baseline "$WORK/cache-before.json"
     admins download "$JOB1" result "$WORK/t1.bmp" >/dev/null 2>&1
     "$BIN/serial_ref" "$IMG" blur "$WORK/t1_ref.ppm" >/dev/null 2>&1
     "$BIN/imgtool" cmp "$WORK/t1.bmp" "$WORK/t1_ref.ppm" >/dev/null 2>&1
     check "并行结果与串行参考逐像素一致" test $? -eq 0
 fi
+
+admins admin resume >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------- T2
 
