@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <jpeglib.h>
+#include <png.h>
 
 static int g_pass = 0, g_fail = 0;
 static char g_dir[512] = ".";
@@ -392,6 +394,68 @@ static void test_compare(void) {
     img_free(&c);
 }
 
+static void test_compressed_inputs(void) {
+    section("PNG / JPEG 解码为统一 RGB 像素");
+    enum { W = 70, H = 67 };
+    char png_path[1024], jpeg_path[1024];
+    snprintf(png_path, sizeof png_path, "%s/input.png", g_dir);
+    snprintf(jpeg_path, sizeof jpeg_path, "%s/input.jpg", g_dir);
+    uint8_t rgba[W * H * 4];
+    for (int i = 0; i < W * H; i++) {
+        rgba[4 * i] = (uint8_t)i;
+        rgba[4 * i + 1] = 40;
+        rgba[4 * i + 2] = 80;
+        rgba[4 * i + 3] = (i % 2) ? 0 : 255;
+    }
+    png_image png = {.version = PNG_IMAGE_VERSION, .width = W, .height = H,
+                     .format = PNG_FORMAT_RGBA};
+    CHECK(png_image_write_to_file(&png, png_path, 0, rgba, 0, NULL), "生成透明 PNG 失败");
+    img_t decoded = {0};
+    CHECK(img_load(png_path, &decoded) == 0, "无法读取透明 PNG");
+    CHECK(decoded.w == W && decoded.h == H && decoded.channels == 3, "PNG 输出几何错误");
+    CHECK(decoded.px && memcmp(decoded.px, (uint8_t[]){0, 40, 80, 255, 255, 255}, 6) == 0,
+          "PNG 颜色或透明背景错误");
+    img_free(&decoded);
+
+    FILE *jpeg = fopen(jpeg_path, "wb");
+    CHECK(jpeg, "无法创建 JPEG 测试文件");
+    if (!jpeg) return;
+    struct jpeg_compress_struct encoder;
+    struct jpeg_error_mgr error;
+    encoder.err = jpeg_std_error(&error);
+    jpeg_create_compress(&encoder);
+    jpeg_stdio_dest(&encoder, jpeg);
+    encoder.image_width = W;
+    encoder.image_height = H;
+    encoder.input_components = 3;
+    encoder.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&encoder);
+    jpeg_simple_progression(&encoder);
+    jpeg_start_compress(&encoder, TRUE);
+    uint8_t rgb[W * 3];
+    for (int x = 0; x < W; x++) memcpy(rgb + x * 3, (uint8_t[]){20, 80, 140}, 3);
+    while (encoder.next_scanline < encoder.image_height) {
+        JSAMPROW row = rgb;
+        jpeg_write_scanlines(&encoder, &row, 1);
+    }
+    jpeg_finish_compress(&encoder);
+    jpeg_destroy_compress(&encoder);
+    fclose(jpeg);
+
+    CHECK(img_load(jpeg_path, &decoded) == 0, "无法读取渐进 JPEG");
+    CHECK(decoded.w == W && decoded.h == H && decoded.channels == 3, "JPEG 输出几何错误");
+    CHECK(decoded.px && abs(decoded.px[0] - 20) <= 3 && abs(decoded.px[1] - 80) <= 3 &&
+          abs(decoded.px[2] - 140) <= 3, "JPEG 颜色错误");
+    img_free(&decoded);
+    const uint8_t short_png[] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    const uint8_t short_jpeg[] = {0xff, 0xd8, 0xff};
+    img_fmt_t fmt;
+    CHECK(img_from_mem(short_png, sizeof short_png, &decoded, &fmt) != 0 &&
+          fmt == IMG_FMT_PNG && !decoded.px, "应拒绝截断 PNG");
+    CHECK(img_from_mem(short_jpeg, sizeof short_jpeg, &decoded, &fmt) != 0 &&
+          fmt == IMG_FMT_JPEG && !decoded.px, "应拒绝截断 JPEG");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1) str_copy(g_dir, sizeof g_dir, argv[1]);
@@ -399,6 +463,7 @@ int main(int argc, char **argv) {
 
     test_basic();
     test_codec();
+    test_compressed_inputs();
     test_tiles();
     test_extract();
     test_parallel_equals_serial();

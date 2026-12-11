@@ -29,6 +29,7 @@
 Linux（目标平台）：
 
 ```bash
+sudo apt-get install -y build-essential libpng-dev libjpeg-dev  # Ubuntu/Debian
 make            # 生成 build/bin/ 下全部可执行文件
 make unit       # 单元测试（文件系统 / 图像 / 进程通信）
 make e2e        # 端到端测试（30 项断言）
@@ -121,7 +122,7 @@ src/
   common/util.c       基础设施实现
   fs/fs.c             自建 inode 文件系统
   fs/fs_cache.c       LRU 块缓存
-  image/image.c       PPM/PGM/BMP 编解码 + 灰度/反色/模糊/Sobel + 切块拼接
+  image/image.c       PNG/JPEG 输入解码、PPM/PGM/BMP 编解码及图像处理
   core/worker.c       工作进程、进程池、IPC、心跳、故障注入
   core/state.c        服务端全局状态、作业提交、事件、JSON/文本报告、管理操作
   core/sched.c        调度线程：派发、接纳、去重、故障恢复、看门狗、抢占

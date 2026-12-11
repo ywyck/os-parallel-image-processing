@@ -206,8 +206,11 @@ static int cmd_submit(cli_t *c, const char *imgpath, const char *opname, const c
     fclose(f);
 
     img_t probe;
-    if (img_from_mem(data, got, &probe, NULL) != 0) {
-        fprintf(stderr, "%s 不是受支持的图像（仅 PPM/PGM/24 位 BMP）\n", imgpath);
+    int decode_rc = img_from_mem(data, got, &probe, NULL);
+    if (decode_rc != 0) {
+        const char *message = decode_rc == -E2BIG ? "PNG/JPEG 解码后超过 16 Mi 像素"
+            : "无法解析图像（支持 PNG/JPEG/PPM/PGM/24 位 BMP）";
+        fprintf(stderr, "%s: %s\n", imgpath, message);
         free(data);
         return 1;
     }

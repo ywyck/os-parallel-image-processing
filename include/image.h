@@ -20,7 +20,9 @@ typedef enum {
     IMG_FMT_UNKNOWN = 0,
     IMG_FMT_PPM, /* P6 真彩色 */
     IMG_FMT_PGM, /* P5 灰度 */
-    IMG_FMT_BMP  /* 24 位未压缩 */
+    IMG_FMT_BMP, /* 24 位未压缩 */
+    IMG_FMT_PNG, /* 仅输入 */
+    IMG_FMT_JPEG /* 仅输入 */
 } img_fmt_t;
 
 /* ---------------- 内存管理 ---------------- */

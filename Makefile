@@ -14,6 +14,16 @@ CFLAGS   ?= -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -pthread
 CPPFLAGS += -Iinclude -D_GNU_SOURCE
 LDFLAGS  ?= -pthread
 LDLIBS   ?=
+LDLIBS   += -lpng -ljpeg
+
+# Homebrew may keep jpeg-turbo outside the compiler's default search paths.
+ifeq ($(shell uname -s),Darwin)
+BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+ifneq ($(BREW_PREFIX),)
+CPPFLAGS += -I$(BREW_PREFIX)/opt/libpng/include -I$(BREW_PREFIX)/opt/jpeg-turbo/include
+LDFLAGS  += -L$(BREW_PREFIX)/opt/libpng/lib -L$(BREW_PREFIX)/opt/jpeg-turbo/lib
+endif
+endif
 
 BUILD := build
 OBJ   := $(BUILD)/obj

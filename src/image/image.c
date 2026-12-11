@@ -8,9 +8,13 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <jpeglib.h>
+#include <png.h>
 
 /* ---------------- 小工具 ---------------- */
 
@@ -86,6 +90,9 @@ int img_clone(const img_t *src, img_t *dst) {
 
 img_fmt_t img_detect(const void *data, size_t len) {
     const uint8_t *d = (const uint8_t *)data;
+    if (!d) return IMG_FMT_UNKNOWN;
+    if (len >= 8 && png_sig_cmp(d, 0, 8) == 0) return IMG_FMT_PNG;
+    if (len >= 2 && d[0] == 0xff && d[1] == 0xd8) return IMG_FMT_JPEG;
     if (len >= 2 && d[0] == 'P' && (d[1] == '6' || d[1] == '5')) return (d[1] == '6') ? IMG_FMT_PPM : IMG_FMT_PGM;
     if (len >= 2 && d[0] == 'B' && d[1] == 'M') return IMG_FMT_BMP;
     return IMG_FMT_UNKNOWN;
@@ -96,6 +103,8 @@ const char *img_fmt_name(img_fmt_t fmt) {
         case IMG_FMT_PPM: return "PPM(P6)";
         case IMG_FMT_PGM: return "PGM(P5)";
         case IMG_FMT_BMP: return "BMP24";
+        case IMG_FMT_PNG: return "PNG";
+        case IMG_FMT_JPEG: return "JPEG";
         default:          return "未知";
     }
 }
@@ -268,6 +277,98 @@ static int bmp_encode(const img_t *img, uint8_t **out, size_t *len) {
     return 0;
 }
 
+/* ---------------- PNG / JPEG 输入 ---------------- */
+
+#define MAX_COMPRESSED_IMAGE_PIXELS (16u * 1024u * 1024u)
+
+static int compressed_image_size(uint32_t w, uint32_t h) {
+    if (!w || !h) return -EINVAL;
+    if (w > MAX_COMPRESSED_IMAGE_PIXELS / h) return -E2BIG;
+    return 0;
+}
+
+static int png_decode(const void *data, size_t len, img_t *out) {
+    png_image png = { .version = PNG_IMAGE_VERSION };
+    img_t decoded = {0};
+    int rc = -EINVAL;
+    if (!png_image_begin_read_from_memory(&png, data, len)) goto done;
+    rc = compressed_image_size(png.width, png.height);
+    if (rc) goto done;
+    rc = img_alloc((int)png.width, (int)png.height, 3, &decoded);
+    if (rc) goto done;
+    png.format = PNG_FORMAT_RGB;
+    png_color white = {255, 255, 255};
+    if (!png_image_finish_read(&png, &white, decoded.px, 0, NULL)) {
+        img_free(&decoded);
+        rc = -EINVAL;
+    }
+done:
+    png_image_free(&png);
+    if (!rc) *out = decoded;
+    return rc;
+}
+
+typedef struct {
+    struct jpeg_error_mgr base;
+    jmp_buf jump;
+} jpeg_error_t;
+
+typedef struct {
+    struct jpeg_decompress_struct decoder;
+    jpeg_error_t error;
+    img_t decoded;
+} jpeg_input_t;
+
+static void jpeg_fail(j_common_ptr decoder) {
+    jpeg_error_t *error = (jpeg_error_t *)decoder->err;
+    longjmp(error->jump, 1);
+}
+
+static void jpeg_message(j_common_ptr decoder, int level) {
+    /* libjpeg can otherwise substitute pixels for truncated input. */
+    if (level < 0) jpeg_fail(decoder);
+}
+
+static int jpeg_decode(const void *data, size_t len, img_t *out) {
+    if (len > ULONG_MAX) return -E2BIG;
+    /* Keep mutable decoder state valid after longjmp. */
+    jpeg_input_t *input = calloc(1, sizeof *input);
+    if (!input) return -ENOMEM;
+    struct jpeg_decompress_struct *decoder = &input->decoder;
+    decoder->err = jpeg_std_error(&input->error.base);
+    decoder->err->error_exit = jpeg_fail;
+    decoder->err->emit_message = jpeg_message;
+    int rc;
+    if (setjmp(input->error.jump)) {
+        rc = -EINVAL;
+        goto done;
+    }
+    jpeg_create_decompress(decoder);
+    jpeg_mem_src(decoder, data, (unsigned long)len);
+    jpeg_read_header(decoder, TRUE);
+    rc = compressed_image_size(decoder->image_width, decoder->image_height);
+    if (rc) goto done;
+    decoder->out_color_space = JCS_RGB;
+    jpeg_start_decompress(decoder);
+    rc = img_alloc((int)decoder->output_width, (int)decoder->output_height, 3, &input->decoded);
+    if (rc) goto done;
+    size_t stride = (size_t)decoder->output_width * 3;
+    while (decoder->output_scanline < decoder->output_height) {
+        JSAMPROW row = input->decoded.px + (size_t)decoder->output_scanline * stride;
+        if (jpeg_read_scanlines(decoder, &row, 1) != 1) {
+            rc = -EINVAL;
+            goto done;
+        }
+    }
+    jpeg_finish_decompress(decoder);
+done:
+    jpeg_destroy_decompress(decoder);
+    if (!rc) *out = input->decoded;
+    else img_free(&input->decoded);
+    free(input);
+    return rc;
+}
+
 /* ---------------- 统一编解码接口 ---------------- */
 
 int img_from_mem(const void *data, size_t len, img_t *out, img_fmt_t *fmt_out) {
@@ -278,6 +379,8 @@ int img_from_mem(const void *data, size_t len, img_t *out, img_fmt_t *fmt_out) {
         case IMG_FMT_PPM:
         case IMG_FMT_PGM: return pnm_decode((const uint8_t *)data, len, out);
         case IMG_FMT_BMP: return bmp_decode((const uint8_t *)data, len, out);
+        case IMG_FMT_PNG: return png_decode(data, len, out);
+        case IMG_FMT_JPEG: return jpeg_decode(data, len, out);
         default:          return -ENOTSUP;
     }
 }

@@ -568,7 +568,8 @@ int srv_submit(const char *owner, const uint8_t *img_data, size_t img_len, op_t 
     memset(&img, 0, sizeof img);
     int rc = img_from_mem(img_data, img_len, &img, NULL);
     if (rc != 0) {
-        seterr(err, err_len, "无法解析图像（仅支持 PPM/PGM/24 位 BMP）");
+        seterr(err, err_len, rc == -E2BIG ? "PNG/JPEG 解码后超过 16 Mi 像素"
+                                        : "无法解析图像（支持 PNG/JPEG/PPM/PGM/24 位 BMP）");
         return rc;
     }
     if (img.w <= 0 || img.h <= 0 || img.channels <= 0) {

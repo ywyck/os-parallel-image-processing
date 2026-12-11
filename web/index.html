@@ -43,7 +43,7 @@
     <form id="submitForm" class="card grow">
       <h2>提交作业</h2>
       <div class="formline">
-        <input id="submitFile" type="file" accept=".ppm,.pgm,.bmp,image/*" required>
+        <input id="submitFile" type="file" accept=".png,.jpg,.jpeg,.ppm,.pgm,.bmp,image/png,image/jpeg,image/bmp" required>
         <select id="submitOp">
           <option value="gray">灰度化 gray</option>
           <option value="invert">反色 invert</option>
@@ -56,7 +56,7 @@
         </select>
         <button type="submit" class="primary">提交</button>
       </div>
-      <p class="hint">支持 PPM(P6) / PGM(P5) / 24 位 BMP。提交后可在下方图块画布观察切块与调度过程。</p>
+      <p class="hint">支持 PNG / JPEG / PPM(P6) / PGM(P5) / 24 位 BMP。透明 PNG 以白色为底处理。</p>
       <p id="submitMsg" class="msg"></p>
     </form>
 

@@ -346,6 +346,32 @@ if command -v node >/dev/null 2>&1; then
     check "app.js 语法检查通过" node --check "$E2E_TMP_JS"
 fi
 
+# ---------------------------------------------------------------- T9
+
+say "T9 网页接口上传 PNG / JPEG"
+if "$BIN/test_image" "$WORK" >"$WORK/image-tests.log"; then
+    for EXT in png jpg; do
+        SOURCE="$WORK/input.$EXT"
+        RESPONSE="$(curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" --data-binary "@$SOURCE" \
+            "$HTTP_BASE/api/submit?op=invert&priority=0")"
+        JOB_ID="$(echo "$RESPONSE" | sed -n 's/.*"job_id": \([0-9][0-9]*\).*/\1/p')"
+        if [ -z "$JOB_ID" ]; then
+            bad "$EXT 上传成功"
+            continue
+        fi
+        ok "$EXT 上传成功"
+        check "$EXT 作业完成" wait_job "$JOB_ID" 15
+        check "$EXT 结果可从网页接口下载" curl -fsS -m 5 \
+            -H "Authorization: Bearer $TOKEN" -o "$WORK/result-$EXT.bmp" \
+            "$HTTP_BASE/api/image?job=$JOB_ID&which=1"
+        check "$EXT 串行参考可运行" "$BIN/serial_ref" "$SOURCE" invert "$WORK/ref-$EXT.ppm"
+        check "$EXT 并行结果与串行参考逐像素一致" "$BIN/imgtool" cmp \
+            "$WORK/result-$EXT.bmp" "$WORK/ref-$EXT.ppm"
+    done
+else
+    bad "生成 PNG/JPEG 测试图（见 $WORK/image-tests.log）"
+fi
+
 # ---------------------------------------------------------------- 汇总
 
 say "汇总"
