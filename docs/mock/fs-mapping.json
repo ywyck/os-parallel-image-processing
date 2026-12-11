@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "inode_generation": "1",
+  "path": "/jobs/12/blocks/t7.blk",
+  "inode": 108,
+  "mappings": [
+    {
+      "logical_block": 1036,
+      "file_offset": 4243456,
+      "offset_in_block": 0,
+      "addressing": "double_indirect",
+      "physical_block": 122,
+      "allocated": true,
+      "index_path": [
+        {
+          "index_block": 120,
+          "entry": 0
+        },
+        {
+          "index_block": 121,
+          "entry": 0
+        }
+      ]
+    }
+  ]
+}

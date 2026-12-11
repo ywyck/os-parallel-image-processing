@@ -30,9 +30,9 @@ LIB      := $(BUILD)/liboslab.a
 TOOLS := mkfs fsck imgtool serial_ref backup bench_cache
 BINS  := server client $(TOOLS)
 
-UNIT_TESTS := test_fs test_image test_ipc
+UNIT_TESTS := test_fs test_image test_ipc test_recovery
 
-.PHONY: all clean test e2e unit dirs web-test timeline-test
+.PHONY: all clean test e2e unit dirs web-test timeline-test bench-schedule
 
 all: dirs $(LIB) $(addprefix $(BIN)/,$(BINS)) $(addprefix $(BIN)/,$(UNIT_TESTS))
 
@@ -71,17 +71,24 @@ $(BIN)/test_image: tests/test_image.c $(LIB) | dirs
 $(BIN)/test_ipc: tests/test_ipc.c $(LIB) | dirs
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LDLIBS) -o $@
 
+$(BIN)/test_recovery: tests/test_recovery.c $(LIB) | dirs
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LDLIBS) -o $@
+
 unit: $(addprefix $(BIN)/,$(UNIT_TESTS))
 	@echo "===== 单元测试 ====="
 	@mkdir -p $(BUILD)/test_tmp
 	@$(BIN)/test_fs $(BUILD)/test_tmp
 	@$(BIN)/test_image $(BUILD)/test_tmp
 	@$(BIN)/test_ipc $(BUILD)/test_tmp
+	@$(BIN)/test_recovery $(BUILD)/test_tmp
 
 test: unit
 
 e2e: all
 	@bash tests/run_e2e.sh
+
+bench-schedule: $(addprefix $(BIN)/,server client imgtool)
+	@python3 tests/bench_schedule.py
 
 clean:
 	rm -rf $(BUILD)

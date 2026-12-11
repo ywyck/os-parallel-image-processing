@@ -225,6 +225,8 @@ typedef struct {
     int running;
     int shutting_down;
     int restoring;
+    int backing_up;
+    int submissions_inflight;
     uint64_t start_ms;
 } server_t;
 
@@ -279,6 +281,17 @@ int       q_count_priority(int priority);
 
 /* ---------------- 查询（生成 JSON / 二进制） ---------------- */
 
+enum { P2_PATH, P2_START, P2_LIMIT, P2_GEN, P2_COUNTS, P2_LEVEL, P2_CHILD, P2_COUNT, P2_INODE, P2_IGEN, P2_OFFSET, P2_LOGICAL, P2_JOB, P2_TILE, P2_FIELDS };
+typedef struct { uint32_t seen; uint64_t values[P2_FIELDS]; char path[512]; char level[20]; } fs_p2_request_t;
+int srv_fs_cache_json(buf_t *out,uint32_t head,uint32_t tail,int expected,uint64_t generation);
+int srv_fs_p2_json(buf_t *out, int kind, const fs_p2_request_t *request);
+void persist_job_dir(uint32_t id, char *out, size_t n);
+void persist_tile_path(uint32_t id, uint32_t idx, char *out, size_t n);
+
+/* Filesystem adapters take no server-state lock; negative errno on failure. */
+int srv_fs_overview_json(buf_t *out, int has_generation, uint64_t generation);
+int srv_fs_bitmap_json(buf_t *out, int inodes, int aggregate, uint32_t start,
+    uint32_t count, uint32_t buckets, int has_generation, uint64_t generation);
 void srv_state_json(const char *user, int role, buf_t *out);
 void srv_job_json(uint32_t job_id, buf_t *out);
 void srv_list_jobs_json(const char *owner_or_null, buf_t *out);

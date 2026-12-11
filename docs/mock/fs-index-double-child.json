@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "inode_generation": "1",
+  "path": "/jobs/12/blocks/t7.blk",
+  "inode": 108,
+  "level": "double_child",
+  "child": 0,
+  "index_block": 121,
+  "start": 0,
+  "count": 2,
+  "total_entries": 1024,
+  "entries": [
+    {
+      "entry": 0,
+      "target_block": 122,
+      "target_kind": "data"
+    },
+    {
+      "entry": 1,
+      "target_block": null,
+      "target_kind": "data"
+    }
+  ]
+}

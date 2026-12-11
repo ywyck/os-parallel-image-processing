@@ -559,7 +559,7 @@ static void dispatch(void) {
     int ntodo = 0;
 
     pthread_mutex_lock(&s->lock);
-    if (s->paused || s->shutting_down || s->restoring) {
+    if (s->paused || s->shutting_down || s->restoring || s->backing_up) {
         pthread_mutex_unlock(&s->lock);
         return;
     }
@@ -663,11 +663,12 @@ static void dispatch(void) {
 
 void sched_notify_high_priority(void) {
     server_t *s = srv();
-    if (s->policy != POLICY_PREEMPT) return;
 
     int victim = -1, pid = -1;
     pthread_mutex_lock(&s->lock);
-    if (q_count_priority(1) <= 0) {
+    if (s->policy != POLICY_PREEMPT ||
+        s->paused || s->backing_up || s->restoring || s->shutting_down ||
+        q_count_priority(1) <= 0) {
         pthread_mutex_unlock(&s->lock);
         return;
     }

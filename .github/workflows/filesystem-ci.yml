@@ -3,7 +3,12 @@ name: Filesystem Linux CI
 on:
   push:
     branches:
+      - main
       - feature/filesystem-enhancement
+      - zoeprewett/d-live-tile-preview
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -17,6 +22,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       - name: Record environment
         run: |
@@ -48,3 +58,29 @@ jobs:
             build/test_tmp/cache.csv
             **/cache-bench.log
           if-no-files-found: warn
+
+      - name: Build complete system
+        run: make all
+
+      - name: Run frontend regression tests
+        run: make web-test
+
+      - name: Run all unit tests
+        run: make test
+
+      - name: Run end-to-end and filesystem HTTP tests
+        run: make e2e
+
+      - name: Validate live timeline and user isolation
+        run: |
+          make timeline-test
+          python3 tests/check_job_access.py
+
+      - name: Compare scheduling policies
+        run: make bench-schedule
+
+      - name: Upload scheduling measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduling-benchmark
+          path: build/schedule-benchmark.csv

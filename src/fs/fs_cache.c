@@ -44,6 +44,8 @@ static struct {
     uint64_t class_reads[3], class_hits[3], class_misses[3];
 } C;
 
+static uint64_t stats_generation; /* Accessed under the existing FS lock. */
+
 static uint32_t bc_hash(uint32_t blk) { return (blk * 2654435761u) % BC_BUCKETS; }
 
 void bc_set_fd(int fd) { C.fd = fd; }
@@ -89,6 +91,15 @@ static bc_entry_t *bc_lookup(uint32_t blk) {
     return NULL;
 }
 
+/* Internal observation only: no custom-cache mutation or accounting.
+ * A miss still incurs backend I/O and may affect the host page cache. */
+int bc_inspect_read(uint32_t blk, void *buf) {
+    if (!buf) return -EINVAL;
+    bc_entry_t *e = bc_lookup(blk);
+    if (e) { memcpy(buf, e->data, FS_BLOCK_SIZE); return 0; }
+    return raw_pread(blk, buf);
+}
+
 static void bc_unlink_lru(bc_entry_t *e) {
     if (e->prev) e->prev->next = e->next; else C.head = e->next;
     if (e->next) e->next->prev = e->prev; else C.tail = e->prev;
@@ -126,6 +137,7 @@ static void bc_drop_entry(bc_entry_t *e) {
 }
 
 int bc_init(uint32_t capacity) {
+    ++stats_generation;
     bc_shutdown();
     memset(C.buckets, 0, sizeof C.buckets);
     C.head = C.tail = NULL;
@@ -272,6 +284,7 @@ void bc_get_stats(fs_cache_stats_t *st) {
 }
 
 void bc_reset_stats(void) {
+    ++stats_generation;
     C.accesses = C.hits = C.misses = C.evictions = C.writes = 0;
     C.backend_reads = C.backend_writes = C.read_errors = C.write_errors = 0;
     memset(C.class_reads, 0, sizeof C.class_reads);
@@ -286,4 +299,18 @@ size_t bc_order(uint32_t *blocks, size_t capacity) {
         ++n;
     }
     return n;
+}
+
+void bc_inspect_cache(uint32_t head_limit, uint32_t tail_limit, fs_cache_snapshot_t *out) {
+    bc_get_stats(&out->stats);
+    out->stats_generation=stats_generation;
+    out->total=C.used;
+    out->head_count=C.used<head_limit?C.used:head_limit;
+    uint32_t remaining=C.used-out->head_count;
+    out->tail_count=remaining<tail_limit?remaining:tail_limit;
+    out->omitted=remaining-out->tail_count;
+    bc_entry_t *e=C.head;
+    for(uint32_t i=0;i<out->head_count;++i,e=e->next)out->head[i]=e->blk;
+    e=C.tail;
+    for(uint32_t i=out->tail_count;i>0;--i,e=e->prev)out->tail[i-1]=e->blk;
 }

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "mount_generation": "1",
+  "inode_generation": "1",
+  "path": "/jobs/12/blocks/t7.blk",
+  "inode": 108,
+  "job": 12,
+  "tile": 7,
+  "type": "file",
+  "committed": true
+}

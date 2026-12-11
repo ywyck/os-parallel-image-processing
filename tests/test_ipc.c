@@ -254,7 +254,20 @@ int main(void) {
         CHECK(rc == 0, "spawn slot %d 失败: %d", s, rc);
     }
     CHECK(worker_pool_alive() == 4, "应有 4 个存活进程");
-    for (int s = 0; s < 4; s++) CHECK(wait_event(WE_READY, s, NULL, 3000), "slot %d 未 READY", s);
+    /* READY events share one queue and can arrive in any slot order.
+     * Collect all slots together instead of discarding another slot's READY. */
+    unsigned ready_mask = 0;
+    deadline = mono_ms() + 3000;
+    while (mono_ms() < deadline && ready_mask != 0x0fu) {
+        worker_event_t e;
+        int got = worker_pool_pop_event(&e, 50);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (e.kind == WE_READY && e.slot >= 0 && e.slot < 4)
+            ready_mask |= 1u << (unsigned)e.slot;
+        worker_event_free(&e);
+    }
+    for (int s = 0; s < 4; s++) CHECK(ready_mask & (1u << s), "slot %d 未 READY", s);
 
     for (int s = 0; s < 4; s++) {
         rc = send_tile_task(s, &img, OP_BLUR, s * 8, 0, 16, 16, (uint32_t)(10 + s), 0, WFAULT_NONE,
