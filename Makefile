@@ -37,7 +37,7 @@ UNIT_TESTS := test_fs test_image test_ipc test_recovery
 all: dirs $(LIB) $(addprefix $(BIN)/,$(BINS)) $(addprefix $(BIN)/,$(UNIT_TESTS))
 
 web-test:
-	node --test tests/test_tile_view.js tests/test_timeline_view.js tests/test_filesystem_view.js tests/test_queue_view.js tests/test_fs_overview.js tests/test_fs_overview_page.js tests/test_app_async.js
+	node --test tests/test_tile_view.js tests/test_timeline_view.js tests/test_filesystem_view.js tests/test_queue_view.js tests/test_fs_overview.js tests/test_fs_overview_page.js tests/test_app_async.js tests/test_fs_workspace.js
 
 timeline-test: all
 	node tests/check_timeline.js

@@ -79,6 +79,28 @@ jobs:
       - name: Compare scheduling policies
         run: make bench-schedule
 
+      - name: Validate real filesystem pages in Chrome
+        run: |
+          python3 -m venv build/browser-venv
+          build/browser-venv/bin/pip install websocket-client
+          fs_ui_browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          test -n "$fs_ui_browser"
+          build/bin/server --image build/fs-browser-ci.img --workers 4 --tcp 0 --http 18085 --web web >build/fs-browser-ci.log 2>&1 &
+          fs_ui_pid=$!
+          trap 'kill "$fs_ui_pid" 2>/dev/null || true; wait "$fs_ui_pid" 2>/dev/null || true' EXIT
+          FS_WORKSPACE_BASE=http://127.0.0.1:18085 BROWSER_BIN="$fs_ui_browser" build/browser-venv/bin/python tests/check_fs_workspace.py
+
+      - name: Upload filesystem page verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: filesystem-pages
+          path: |
+            build/linux-check/fs-workspace/report.json
+            build/linux-check/fs-workspace/*.png
+            build/fs-browser-ci.log
+          if-no-files-found: warn
+
       - name: Upload scheduling measurements
         uses: actions/upload-artifact@v4
         with:

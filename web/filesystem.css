@@ -60,3 +60,17 @@
 .fs-map-cell { color: #142f4a; font-size: 11px; border: 1px solid #9bb3c7; border-radius: 3px; min-height: 30px;
   background: linear-gradient(to right, #80afd9 var(--fill), #eff4f9 var(--fill)); padding: 5px; }
 .fs-map-cell:hover, .fs-map-cell:focus-visible { outline: 2px solid #265ca2; outline-offset: 1px; }
+
+.fs-grow { flex: 1; min-width: 0; }
+.fs-grow input { width: 100%; max-width: none; }
+.fs-block-links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
+.fs-block-links p { flex-basis: 100%; }
+.fs-pointer { padding: 5px; background: var(--fs-soft); border-radius: 5px; font-size: 12px; }
+.fs-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; font-size: 12px; }
+.fs-panel .card, .fs-panel .fs-table-scroll { min-width: 0; }
+.fs-panel table { width: 100%; font-size: 13px; }
+.fs-panel svg { width: 100%; max-height: 200px; }
+.fs-panel input[type=checkbox] { width: auto; }
+#fsDirectory { overflow-x: auto; }
+#cacheStats strong { font-size: 18px; overflow-wrap: anywhere; }
+#fsIndex, #fsMapping { overflow-x: auto; }

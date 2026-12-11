@@ -433,3 +433,31 @@ requests do not imply measured physical I/O or elapsed-time improvements.
 
 Three illustrative fixtures: fs-cache.json (read/write samples), fs-cache-disabled.json
 (capacity zero), fs-cache-no-reads.json (enabled, no read samples). They are not live data.
+
+
+## P4 — Check and repair (Schema 1)
+
+Administrator-only `POST /api/fs/check?action=check|repair`, Bearer header only.
+Only that exact query is accepted (400 otherwise); GET/HEAD return 405.
+401/403 retain the existing authentication behavior. Both actions return 409 while
+any job is unfinished, worker is busy, tile is committing, submission is in flight,
+or backup/restore/shutdown is active. The server lock is held throughout and the
+existing server → FS lock order is preserved; new submissions cannot enter midway.
+
+The check calls the real `fs_check(0)`. It does not modify disk data, but invalidates
+and repopulates read cache entries, so it is not a non-invasive cache observation.
+Repair requires the checkbox in the page. The server first checks, exports a synced
+image beside the current disk as `<image>.pre-repair-<timestamp>.img`, then calls
+`fs_check(1)` and synchronizes. Export failure prevents repair. Copies remain available
+for the existing administrator restore command; they are not deleted automatically.
+The checker preserves structural errors it cannot safely repair, and reports remaining
+errors rather than claiming every detected issue was repaired. This checks metadata
+consistency, not all image pixel CRCs.
+
+Response: `schema_version:1`, Unix `checked_ms`, boolean `repair` and `clean`, numeric
+`before_errors` / `remaining_errors`, text `before_report` / `after_report`, and
+`backup_path` (empty for check). A completed scan with remaining errors is HTTP 200
+with `clean:false`; execution/backup/sync failures are HTTP 500 and logged, not a
+fabricated clean report. A failed repair may already have changed metadata; retain its
+backup and inspect the log. Each request runs a fresh scan; reports are not persisted
+by this endpoint. The page only displays results for its current account/session.

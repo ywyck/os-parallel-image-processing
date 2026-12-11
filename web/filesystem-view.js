@@ -1,4 +1,4 @@
-/* Filesystem 导航、作业上下文核验与 P1 Schema 1 生命周期。P2 映射仍待交付。 */
+/* Filesystem 导航、作业上下文核验及真实观测页面生命周期。 */
 (function (root) {
   'use strict';
   var PAGES = ['p1', 'p2', 'p3', 'p4'];
@@ -18,6 +18,7 @@
     var token = win.localStorage.getItem('oslab_token') || '';
     var revision = 0;
     var p1 = root.FSOverviewPage ? root.FSOverviewPage.init(win, doc) : null;
+    var workspace = root.FSWorkspace ? root.FSWorkspace.init(win, doc) : null;
     function showSession(text, login) {
       doc.getElementById('fsSession').textContent = text;
       doc.getElementById('fsLogin').hidden = !login;
@@ -30,6 +31,7 @@
         if (route.page === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
       });
       if (p1) p1.visibility();
+      if (workspace) workspace.activate(route);
       var context = doc.getElementById('fsContext'), status = doc.getElementById('fsContextStatus');
       context.hidden = route.job === null && !route.invalid;
       if (route.invalid) {
@@ -49,7 +51,7 @@
         if (version !== revision) return;
         if (!data.job || data.job.id !== route.job) throw new Error('作业返回信息无效。');
         if (route.tile !== null && (!Array.isArray(data.tiles) || !data.tiles.some(function (t) { return t.idx === route.tile; }))) throw new Error('作业中不存在该图块。');
-        status.textContent = '已核对作业访问权限。文件、inode 与物理块的真实映射待接入。';
+        status.textContent = '已核对作业访问权限。管理员可在 P2 查看真实文件映射。';
       }).catch(function (error) { if (version === revision) status.textContent = error.message; });
     }
     doc.querySelectorAll('[data-fs-page]').forEach(function (link) {

@@ -14,7 +14,7 @@
   <div class="session"><span id="fsSession" class="muted">正在检查登录状态…</span><a id="fsLogin" href="index.html">返回控制台登录</a></div>
 </header>
 <main class="fs-main">
-  <div class="fs-heading"><div><p class="fs-kicker">FILESYSTEM OBSERVABILITY</p><h2>从磁盘到文件，查看真实存储状态</h2><p class="hint">P1 已接入真实磁盘分配；P2 文件映射、P3 缓存后端已就绪，页面接入待完成；P4 恢复接口待交付。</p></div><span class="fs-status">P1 · Schema 1</span></div>
+  <div class="fs-heading"><div><p class="fs-kicker">FILESYSTEM OBSERVABILITY</p><h2>从磁盘到文件，查看真实存储状态</h2><p class="hint">目录、索引、缓存及一致性检查均来自真实服务端；教学实验独立运行。</p></div><span class="fs-status">实时文件系统</span></div>
   <nav class="fs-nav" aria-label="Filesystem 子页面">
     <a href="#p1" data-fs-page="p1">P1 磁盘总览</a><a href="#p2" data-fs-page="p2">P2 文件与 inode</a>
     <a href="#p3" data-fs-page="p3">P3 缓存监控</a><a href="#p4" data-fs-page="p4">P4 一致性与恢复</a>
@@ -44,30 +44,33 @@
     </section>
   </section>
   <section id="fs-p2" class="fs-panel" aria-labelledby="fs-p2-title" hidden>
-    <div class="fs-section-title"><h2 id="fs-p2-title">P2 · 文件与 inode</h2><span class="muted">文件映射：待接入</span></div>
-    <div class="fs-files-layout">
-      <section class="card"><h3>真实目录树</h3><div class="fs-empty"><strong>目录快照待接入</strong><p>尚未读取目录，不展示示例文件或推测路径。</p></div></section>
-      <section class="card"><h3>inode 属性</h3><dl class="fs-properties"><dt>选中文件</dt><dd>待选择</dd><dt>inode 编号</dt><dd>—</dd><dt>类型 / 大小</dt><dd>— / —</dd><dt>已分配物理块</dt><dd>—</dd></dl><p class="hint">作业与图块入口将通过真实映射接口定位文件。</p></section>
-    </div>
-    <section class="card"><h3>文件块索引</h3><div class="fs-index-grid"><div><h4>直接索引</h4><p>待加载</p></div><div><h4>一级间接索引</h4><p>待加载</p></div><div><h4>二级间接索引</h4><p>待加载</p></div></div></section>
-    <section class="card"><h3>逻辑地址转换与物理块定位</h3><div class="fs-controls"><label>文件字节偏移<input type="number" min="0" placeholder="请先选择文件" disabled></label><button disabled>转换地址</button><button disabled>在磁盘总览中定位</button></div><div class="fs-empty"><strong>等待文件与索引信息</strong><p>接入后显示逻辑块、索引路径、物理块号及块内偏移。</p></div></section>
+    <div class="fs-section-title"><h2 id="fs-p2-title">P2 · 文件与 inode</h2><span class="fs-status">真实文件系统 · 管理员专用</span></div>
+    <p id="filesStatus" role="status" class="hint"></p>
+    <form id="fsPathForm" class="fs-controls"><label class="fs-grow">绝对路径<input id="fsPath" value="/" maxlength="511" required></label><button>打开</button><button type="button" id="fsParent">上级目录</button><label><input id="fsCounts" type="checkbox"> 按需统计全部已分配块</label></form>
+    <div class="fs-files-layout"><section class="card"><h3>目录浏览</h3><p id="fsDirectoryPath" class="hint"></p><div id="fsDirectory"></div><button id="fsDirectoryMore" hidden>加载下一页</button></section><section class="card"><h3>inode 属性</h3><div id="fsInode"></div><p class="hint">各请求独立采样；inode 代次标识对象身份，不代表内容版本。提交标记及存储 CRC 不代表重新校验像素。</p></section></div>
+    <section class="card"><h3>文件块索引</h3><div id="fsDirect" class="fs-block-links"></div><form id="fsIndexForm" class="fs-controls"><label>索引层<select id="fsIndexLevel"><option value="single">一级间接</option><option value="double_root">二级根索引</option><option value="double_child">二级子索引</option></select></label><label>子索引号<input id="fsIndexChild" type="number" min="0" max="1023" value="0"></label><label>起始项<input id="fsIndexStart" type="number" min="0" max="1023" value="0"></label><label>项数<input id="fsIndexCount" type="number" min="1" max="256" value="32"></label><button>读取索引</button></form><div id="fsIndex"></div></section>
+    <section class="card"><h3>逻辑地址转换与物理块定位</h3><form id="fsMappingForm" class="fs-controls"><label>文件字节偏移<input id="fsOffset" type="text" inputmode="numeric" pattern="[0-9]+" value="0" required></label><button>转换地址</button></form><div id="fsMapping"></div><p class="hint">仅高亮实际返回的块；空洞不推测物理地址。点击物理块号跳转 P1 对应区间。</p></section>
   </section>
   <section id="fs-p3" class="fs-panel" aria-labelledby="fs-p3-title" hidden>
-    <div class="fs-section-title"><h2 id="fs-p3-title">P3 · 缓存监控</h2><span class="fs-status">真实系统 · 待接入</span></div>
-    <section class="card"><h3>真实 LRU 队列</h3><div class="fs-queue-ends"><span>最近使用端 MRU</span><span>最久未使用端 LRU</span></div><div class="fs-empty"><strong>等待缓存队列快照</strong><p>此处仅展示真实缓存状态。</p></div></section>
-    <div class="fs-two-columns"><section class="card"><h3>分类命中率</h3><div class="fs-empty"><strong>统计待接入</strong><p>分类口径、命中与访问次数由底层观测接口提供。</p></div></section><section class="card"><h3>后端读写统计</h3><dl class="fs-properties"><dt>后端读取</dt><dd>—</dd><dt>后端写入</dt><dd>—</dd><dt>统计起点</dt><dd>待接入</dd></dl></section></div>
-    <section class="card"><h3>命中率与读写趋势</h3><div class="fs-empty"><strong>等待连续观测样本</strong><p>采样时间和统计口径确定后启用趋势曲线。</p></div></section>
-    <section id="cacheDemo" class="card fs-teaching" aria-labelledby="cacheDemoTitle"><div class="fs-section-title"><h3 id="cacheDemoTitle">缓存算法教学实验台</h3><span class="fs-demo-badge">独立教学 · 非真实缓存</span></div><p>教学实验与系统监控分开，不修改真实缓存。</p><div class="fs-controls"><label>实验算法<select disabled><option>实验方案待确定</option></select></label><label>模拟容量<input type="number" min="1" placeholder="待确定" disabled></label></div><label class="fs-demo-sequence">访问序列<textarea rows="3" placeholder="实验输入格式与步骤将在教学方案确定后开放。" disabled></textarea></label><div class="fs-controls"><button disabled>执行一步</button><button disabled>重置实验</button></div><p id="cacheDemoStatus" class="hint" role="status">教学实验布局已预留，尚未生成模拟结果。</p></section>
+    <div class="fs-section-title"><h2 id="fs-p3-title">P3 · 缓存监控</h2><span class="fs-status">真实 LRU · 每秒采样</span></div><p id="cacheStatus" role="status" class="hint"></p>
+    <form id="fsCacheForm" class="fs-controls"><label>缓存容量（块，0 关闭）<input id="fsCacheCapacity" type="number" min="0" max="65536" value="256" required></label><button>应用容量</button></form>
+    <div id="cacheStats" class="fs-stats"></div>
+    <section class="card"><h3>真实 LRU 队列 · MRU → LRU</h3><div id="cacheQueue" class="fs-block-links"></div><p id="cacheQueueNote" class="hint"></p></section>
+    <section class="card"><h3>分类命中率</h3><div id="cacheClasses" class="fs-table-scroll"></div></section>
+    <section class="card"><h3>最近 60 次区间采样</h3><div id="cacheTrend"></div><p class="hint">蓝线为区间读命中率。区间读写为后端块请求数，不是物理磁盘 I/O。代次变化或计数回退后重新建立基线。</p><div id="cacheIntervals" class="fs-table-scroll"></div></section>
+    <section id="cacheDemo" class="card fs-teaching"><div class="fs-section-title"><h3>缓存算法教学实验台</h3><span class="fs-demo-badge">独立教学 · 非真实缓存</span></div><p>对同一访问序列逐步比较 LRU 与 FIFO；不会修改真实缓存。</p><form id="cacheDemoForm" class="fs-controls"><label>容量<input id="demoCapacity" type="number" min="1" max="128" value="3" required></label><label class="fs-grow">访问序列（空格或逗号分隔）<input id="demoSequence" value="1 2 3 1 4 1 2 5" required></label><button>重置实验</button><button type="button" id="demoStep">执行一步</button><button type="button" id="demoRun">运行全部</button></form><p id="cacheDemoStatus" role="status" class="hint"></p><div id="cacheDemoResult" class="fs-table-scroll"></div></section>
   </section>
   <section id="fs-p4" class="fs-panel" aria-labelledby="fs-p4-title" hidden>
-    <div class="fs-section-title"><h2 id="fs-p4-title">P4 · 一致性与恢复</h2><span class="muted">检查状态：未获取</span></div>
-    <section class="card"><div class="fs-section-title"><h3>FSCK 检查报告</h3><div class="fs-controls"><button disabled>运行只读检查</button><button class="danger" disabled>执行修复</button></div></div><div class="fs-empty"><strong>尚无检查报告</strong><p>操作权限、并发约束与报告接口确定后启用检查与修复。</p></div></section>
-    <div class="fs-two-columns"><section class="card"><h3>修复前</h3><div class="fs-empty"><strong>无基线报告</strong><p>等待真实检查结果。</p></div></section><section class="card"><h3>修复后</h3><div class="fs-empty"><strong>无修复结果</strong><p>不会将“未检查”显示为“无错误”。</p></div></section></div>
+    <div class="fs-section-title"><h2 id="fs-p4-title">P4 · 一致性与恢复</h2><span class="fs-status">真实 FSCK · 管理员专用</span></div>
+    <section class="card"><h3>检查与修复</h3><p>请先等待全部作业完成。检查不修改磁盘，但会刷新文件系统读缓存。修复前自动导出镜像备份；无法可靠修复的问题会保留在报告中。</p><div class="fs-controls"><button id="fsCheck">运行只读检查</button><label><input id="fsRepairConsent" type="checkbox"> 确认修复，保留自动备份</label><button id="fsRepair" class="danger" disabled>备份并修复</button></div><p id="checkStatus" role="status" class="hint">尚未检查。</p><p id="checkBackup" class="hint"></p></section>
+    <div class="fs-two-columns"><section class="card"><h3>检查 / 修复前</h3><pre id="checkBefore">尚无检查报告</pre></section><section class="card"><h3>修复后</h3><pre id="checkAfter">尚未执行修复</pre></section></div>
+    <section class="card"><h3>镜像备份与恢复</h3><p>整盘备份和恢复沿用“作业与调度”管理员控制区，可指定镜像路径；恢复后请重新加载本页面，所有观测快照均重新读取。</p><a href="index.html">打开管理员控制区</a></section>
   </section>
 </main>
 <script src="cache-demo.js"></script>
 <script src="fs-overview.js"></script>
 <script src="fs-overview-page.js"></script>
+<script src="fs-workspace.js"></script>
 <script src="filesystem-view.js"></script>
 </body>
 </html>

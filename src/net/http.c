@@ -289,6 +289,18 @@ static void fs_cache_route(int fd,const req_t *r) {
 
 static void fs_route(int fd, const req_t *r, int role) {
     if (role != ROLE_ADMIN) { send_err(fd,403,"Forbidden","需要管理员权限"); return; }
+    if (!strcmp(r->path,"/api/fs/check")) {
+        if (strcmp(r->method,"POST")) { send_err(fd,405,"Method Not Allowed","仅允许 POST"); return; }
+        if (r->fs_bad_query || (strcmp(r->query,"action=check") && strcmp(r->query,"action=repair"))) {
+            send_err(fd,400,"Bad Request","action 必须为 check 或 repair"); return;
+        }
+        buf_t out; buf_init(&out);
+        int rc=srv_fs_check_json(!strcmp(r->query,"action=repair"),&out);
+        if (!rc) send_json(fd,200,"OK",&out);
+        else if (rc==-EBUSY) send_err(fd,409,"Conflict","请等待全部作业完成及提交、备份、恢复结束后再检查或修复");
+        else send_err(fd,500,"Internal Server Error","检查或备份失败，未完成修复；请查看服务端日志");
+        buf_free(&out); return;
+    }
     if (strcmp(r->method,"GET")) { send_err(fd,405,"Method Not Allowed","仅允许 GET"); return; }
     if(!strcmp(r->path,"/api/fs/cache")){fs_cache_route(fd,r);return;}
     const char *p2_routes[]={"/api/fs/directory","/api/fs/inode","/api/fs/index","/api/fs/mapping","/api/fs/job-storage"};

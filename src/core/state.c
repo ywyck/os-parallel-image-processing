@@ -1434,6 +1434,51 @@ static int check_fs_image(const char *path) {
     return ok ? 0 : -EINVAL;
 }
 
+int srv_fs_check_json(int repair, buf_t *out) {
+    server_t *s=srv();
+    char before[65536]="", after[65536]="", backup[768]="";
+    pthread_mutex_lock(&s->lock);
+    if (s->backing_up || s->restoring || s->shutting_down || s->submissions_inflight) {
+        pthread_mutex_unlock(&s->lock); return -EBUSY;
+    }
+    for (int i=0;i<s->job_count;i++) {
+        if (s->jobs[i]->state!=JOB_COMPLETED && s->jobs[i]->state!=JOB_FAILED) {
+            pthread_mutex_unlock(&s->lock); return -EBUSY;
+        }
+        for (int t=0;t<s->jobs[i]->total;t++) if (s->jobs[i]->tiles[t].state==TILE_COMMITTING) {
+            pthread_mutex_unlock(&s->lock); return -EBUSY;
+        }
+    }
+    for (int i=0;i<s->worker_count;i++) if (s->workers[i].state==WS_BUSY) {
+        pthread_mutex_unlock(&s->lock); return -EBUSY;
+    }
+    /* Preserve server -> FS lock order and prevent submission/restore throughout.
+       No incomplete atomic tile/job writes can exist after the idle check. */
+    int initial=fs_check(0,before,sizeof before), remaining=initial, rc=0;
+    if (initial<0) rc=initial;
+    if (!rc && repair) {
+        const char *image=fs_image_path();
+        if (!image || snprintf(backup,sizeof backup,"%s.pre-repair-%llu.img",image,
+                              (unsigned long long)now_ms()) >= (int)sizeof backup) rc=-EINVAL;
+        else rc=fs_export_image(backup);
+        if (!rc) {
+            remaining=fs_check(1,after,sizeof after);
+            if (remaining<0) rc=remaining;
+            else rc=fs_sync();
+        }
+    }
+    if (!rc) {
+        buf_printf(out,"{\"schema_version\":1,\"checked_ms\":%llu,\"repair\":%s,\"before_errors\":%d,\"remaining_errors\":%d,\"clean\":%s,\"before_report\":",
+                   (unsigned long long)now_ms(),repair?"true":"false",initial,remaining,remaining==0?"true":"false");
+        json_str(out,before); buf_append_str(out,",\"after_report\":");
+        json_str(out,repair?after:before); buf_append_str(out,",\"backup_path\":");
+        json_str(out,backup); buf_append_str(out,"}");
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (rc) LOGE("FSCK failed rc=%d backup=%s",rc,backup);
+    return rc;
+}
+
 int srv_backup(const char *path, char *err, size_t err_len) {
     server_t *s = srv();
     pthread_mutex_lock(&s->lock);

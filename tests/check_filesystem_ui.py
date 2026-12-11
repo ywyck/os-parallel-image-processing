@@ -117,7 +117,7 @@ def main():
             browser.js(f"document.querySelector('[data-fs-page=p{p}]').click()")
             browser.wait(f"!document.getElementById('fs-p{p}').hidden")
             assert browser.js("document.querySelectorAll('.fs-panel:not([hidden])').length") == 1
-            assert browser.js("Array.from(document.querySelectorAll('.fs-panel button, .fs-panel input, .fs-panel select, .fs-panel textarea')).every(e => e.disabled)")
+            assert browser.js("document.getElementById('fsCheck').disabled && document.getElementById('fsRepair').disabled")
             browser.screenshot(f'p{p}-desktop.png')
         browser.js('history.back()')
         browser.wait("location.hash === '#p3' && !document.getElementById('fs-p3').hidden")
@@ -130,7 +130,7 @@ def main():
         assert browser.js("document.getElementById('fsContextLabel').textContent.includes('图块 #0')")
         browser.js("document.querySelector('[data-fs-page=p3]').click()")
         assert browser.js('location.search') == f'?job={job}&tile=0'
-        assert not any('/api/fs' in u or '/api/filesystem' in u for u in browser.requests)
+        assert not any('/mock/' in u for u in browser.requests)
         browser.js('localStorage.setItem("oslab_user", "alice"); localStorage.setItem("oslab_role", "user")')
         browser.navigate('/index.html')
         browser.wait("!document.getElementById('appView').hidden && document.getElementById('pixelProgress').textContent.includes('6/6')")
@@ -160,7 +160,7 @@ def main():
         assert not browser.errors, browser.errors
         report = {'pages': 4, 'backForward': True, 'contextPreserved': True, 'jobLink': True,
             'tileZeroLink': True, 'unauthorizedContextRejected': True, 'invalidContextRejected': True,
-            'noInventedFilesystemApi': True, 'pendingControlsDisabled': True, 'mobileNoOverflow': True,
+            'noMockFallback': True, 'unauthenticatedMaintenanceDisabled': True, 'mobileNoOverflow': True,
             'runtimeErrors': browser.errors}
         (WORK / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
         print('PASS', json.dumps(report, ensure_ascii=False))

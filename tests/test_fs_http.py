@@ -211,6 +211,8 @@ def main():
     if args.pending_job is not None:
         try:
             assert request(base,"/api/state",admin)["paused"] is True
+            request(base,"/api/fs/check?action=check",admin,method="POST",status=409)
+            request(base,"/api/fs/check?action=repair",admin,method="POST",status=409)
             location=request(base,f"/api/fs/job-storage?job={args.pending_job}",admin)
             assert location["type"] == "directory"
             request(base,f"/api/fs/job-storage?job={args.pending_job}&tile=0",admin,status=404)
@@ -229,6 +231,17 @@ def main():
             assert int(after["accesses"])>int(before["accesses"]) and int(after["writes"])>int(before["writes"])
         print("Filesystem P2 committed-job HTTP tests passed")
         return
+    request(base,"/api/fs/check?action=check",method="POST",status=401)
+    request(base,"/api/fs/check?action=check",user,method="POST",status=403)
+    request(base,"/api/fs/check?action=check",admin,status=405)
+    for bad in ("", "action=bad", "action=repair&extra=1", "action=check&action=repair"):
+        request(base,"/api/fs/check?"+bad,admin,method="POST",status=400)
+    checked=request(base,"/api/fs/check?action=check",admin,method="POST")
+    assert checked["schema_version"]==1 and checked["clean"] and not checked["repair"]
+    assert checked["before_errors"]==0 and checked["backup_path"]==""
+    repaired=request(base,"/api/fs/check?action=repair",admin,method="POST")
+    assert repaired["clean"] and repaired["repair"] and repaired["remaining_errors"]==0
+    assert ".pre-repair-" in repaired["backup_path"]
     overview = request(base, "/api/fs/overview", admin)
     validate(overview)
     samples = {"overview": overview}
